@@ -542,6 +542,12 @@ export default {
     }
     if (req.method !== 'GET') return json({ error: 'GET만 지원해요' }, 405, h);
     try {
+      if (url.pathname === '/egress') { // 이 서버가 밖으로 나갈 때 쓰는 IP 주소 확인용
+        const ask = u => fetch(u, { cf: { cacheTtl: 0 } }).then(r => r.text()).then(t => t.trim().slice(0, 60)).catch(() => 'error');
+        const v4 = await Promise.all(Array.from({ length: 6 }, (_, i) => ask('https://api.ipify.org/?n=' + i + Date.now())));
+        const any = await Promise.all(Array.from({ length: 3 }, (_, i) => ask('https://api64.ipify.org/?n=' + i + Date.now())));
+        return json({ colo: (req.cf && req.cf.colo) || null, ipv4: [...new Set(v4)], any: [...new Set(any)], at: new Date().toISOString() }, 200, h);
+      }
       if (url.pathname === '/health') {
         return json({ ok: !!(env.KIS_APPKEY && env.KIS_APPSECRET), env: mode || env.KIS_ENV || 'auto', kv: !!env.TOKENS, toss: await hasToss(env),
           setupLast: env.TOKENS ? await env.TOKENS.get('setup-last', 'json').catch(() => null) : null,
