@@ -1,3 +1,6 @@
 # 한국투자증권 KIS Developers에서 발급받은 값을 넣으세요 (이 파일에는 실제 값을 적지 마세요)
 KIS_APPKEY=
 KIS_APPSECRET=
+# 선택: 토스증권 Open API 키 (미국 주식 · 환율 · 시가총액)
+TOSS_CLIENT_ID=
+TOSS_CLIENT_SECRET=

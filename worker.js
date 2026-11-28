@@ -7,11 +7,19 @@
 //   ALLOW_ORIGIN   (Text)    시세를 받아 갈 사이트 주소(쉼표로 여러 개). 없으면 아래 DEFAULT_ORIGINS
 // KV 네임스페이스 TOKENS: 접근 토큰을 하루 동안 저장해 재사용해요 (wrangler.jsonc에서 자동 생성).
 //
+// 선택: 토스증권 Open API 키를 추가하면 미국 주식 · 환율 · 발행주식수도 중계해요
+//   TOSS_CLIENT_ID      (Secret)  토스증권 Open API client_id
+//   TOSS_CLIENT_SECRET  (Secret)  토스증권 Open API client_secret
+//
 // 엔드포인트
 //   GET /health                    설정 상태 확인
-//   GET /index                     코스피 · 코스닥 · 코스피200 지수
-//   GET /quotes?codes=005930,...   종목 시세 (최대 30개)
-//   GET /chart?code=005930         오늘 1분봉 (최근 약 2시간)
+//   GET /index                     코스피 · 코스닥 · 코스피200 지수            (한국투자증권)
+//   GET /quotes?codes=005930,...   한국 종목 시세, 최대 30개                   (한국투자증권)
+//   GET /chart?code=005930         오늘 1분봉, 최근 약 2시간                   (한국투자증권)
+//   GET /us?symbols=AAPL,MSFT,...  미국 종목 현재가 + 전일 종가, 최대 200개    (토스증권)
+//   GET /meta?symbols=AAPL,005930  종목명 · 시장 · 발행주식수, 최대 200개      (토스증권)
+//   GET /fx                        원/달러 환율, 1분 갱신                      (토스증권)
+//   GET /tchart?symbol=AAPL        1분봉 200개                                 (토스증권)
 
 const BASE = {
   real: 'https://openapi.koreainvestment.com:9443',
@@ -226,6 +234,146 @@ async function chart(env, code) {
   return { points };
 }
 
+// ---------- TOSS (토스증권 Open API) ----------
+const TOSS = 'https://openapi.tossinvest.com';
+const hasToss = env => !!(env.TOSS_CLIENT_ID && env.TOSS_CLIENT_SECRET);
+// 토스는 키 하나에 유효한 토큰이 1개뿐이라(재발급하면 이전 토큰은 무효), KV에 저장해 함께 써요
+let tossTok = null, tossIssuing = null;
+const freshT = t => t && t.token && t.exp - Date.now() > 5 * 60 * 1000;
+async function tossShared(env) {
+  if (!env.TOKENS) return null;
+  try { const t = await env.TOKENS.get('toss-token', 'json'); return freshT(t) ? t : null; } catch (_) { return null; }
+}
+async function tossToken(env, rejected) {
+  if (!rejected && freshT(tossTok)) return tossTok.token;
+  const shared = await tossShared(env);
+  if (shared && shared.token !== rejected) { tossTok = shared; return shared.token; }
+  if (!tossIssuing) {
+    tossIssuing = (async () => {
+      const r = await fetch(TOSS + '/oauth2/token', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ grant_type: 'client_credentials', client_id: env.TOSS_CLIENT_ID, client_secret: env.TOSS_CLIENT_SECRET }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!d.access_token) throw new Error('토스 토큰 발급 실패: ' + (d.error_description || d.error || 'HTTP ' + r.status));
+      const t = { token: d.access_token, exp: Date.now() + (Number(d.expires_in) || 3600) * 1000 };
+      tossTok = t;
+      if (env.TOKENS) {
+        try { await env.TOKENS.put('toss-token', JSON.stringify(t), { expirationTtl: Math.max(60, Math.floor((t.exp - Date.now()) / 1000)) }); } catch (_) {}
+      }
+      return t.token;
+    })().finally(() => { tossIssuing = null; });
+  }
+  return tossIssuing;
+}
+async function toss(env, path, params) {
+  let token = await tossToken(env);
+  const url = TOSS + path + (params ? '?' + new URLSearchParams(params) : '');
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const r = await fetch(url, { headers: { authorization: 'Bearer ' + token, accept: 'application/json' } });
+    const d = await r.json().catch(() => null);
+    if (r.ok && d) return d.result;
+    if (r.status === 401 && attempt === 0) { // 다른 인스턴스가 토큰을 새로 받았을 수 있어요
+      if (tossTok && tossTok.token === token) tossTok = null;
+      token = await tossToken(env, token);
+      continue;
+    }
+    if (r.status === 429) { await sleep(Math.min(3, Number(r.headers.get('retry-after')) || 1) * 1000); continue; }
+    const err = d && d.error;
+    const e = new Error('토스 ' + ((err && (err.code || err)) || 'HTTP ' + r.status) + (err && err.message ? ': ' + err.message : ''));
+    e.status = r.status;
+    throw e;
+  }
+  const e = new Error('토스 요청 한도를 넘었어요. 잠시 뒤 다시 시도해요.');
+  e.status = 429;
+  throw e;
+}
+// 여러 종목 조회: 모르는 종목이 섞여 요청이 통째로 거절되면 반씩 나눠서 문제 종목만 걸러 내요
+const tossBad = new Set();
+async function tossBatch(env, path, symbols) {
+  const list = symbols.filter(x => !tossBad.has(x));
+  if (!list.length) return [];
+  try { return (await toss(env, path, { symbols: list.join(',') })) || []; }
+  catch (e) {
+    if (e.status !== 400 && e.status !== 404) throw e;
+    if (list.length === 1) { tossBad.add(list[0]); return []; }
+    const mid = list.length >> 1;
+    return [...await tossBatch(env, path, list.slice(0, mid)), ...await tossBatch(env, path, list.slice(mid))];
+  }
+}
+// 지금 가격이 속한 미국 거래일 (데이마켓 시작 ~ 다음 거래일 데이마켓 시작 전)
+async function usDay(env) {
+  return cached('uscal', 5 * 60 * 1000, async () => {
+    const c = await toss(env, '/api/v1/market-calendar/US');
+    const now = Date.now();
+    const days = [c.nextBusinessDay, c.today, c.previousBusinessDay].filter(Boolean).map(d => {
+      const ses = ['dayMarket', 'preMarket', 'regularMarket', 'afterMarket'].map(k => d[k]).filter(x => x && x.startTime && x.endTime);
+      if (!ses.length) return null;
+      const first = ses.reduce((a, b) => (Date.parse(b.startTime) < Date.parse(a.startTime) ? b : a));
+      return { date: d.date, start: Date.parse(first.startTime), startIso: first.startTime, sessions: ses.map(x => [Date.parse(x.startTime), Date.parse(x.endTime)]) };
+    }).filter(Boolean);
+    return days.find(d => d.start <= now) || null;
+  });
+}
+// 전일 종가: 현재 거래일 시작 전의 마지막 일봉 종가. 거래일마다 한 번만 조회해서 KV에 모아 둬요
+let prevMem = { date: null, map: {}, syncedAt: 0 };
+async function usPrev(env, day, symbols) {
+  const key = 'usprev:' + day.date;
+  if (prevMem.date !== day.date) prevMem = { date: day.date, map: {}, syncedAt: 0 };
+  const need = () => symbols.filter(x => !(x in prevMem.map) && !tossBad.has(x));
+  if (need().length && env.TOKENS && Date.now() - prevMem.syncedAt > 15000) {
+    prevMem.syncedAt = Date.now();
+    try { Object.assign(prevMem.map, (await env.TOKENS.get(key, 'json')) || {}); } catch (_) {}
+  }
+  const batch = need().slice(0, 6);
+  if (batch.length) {
+    let added = 0;
+    await Promise.all(batch.map(async sym => {
+      try {
+        const r = await toss(env, '/api/v1/candles', { symbol: sym, interval: '1d', count: '1', before: day.startIso });
+        const c = r && r.candles && r.candles[0];
+        prevMem.map[sym] = c ? Number(c.closePrice) : null;
+        added++;
+      } catch (e) {
+        if (e.status === 400 || e.status === 404) { prevMem.map[sym] = null; added++; }
+      }
+    }));
+    if (added && env.TOKENS) {
+      try { await env.TOKENS.put(key, JSON.stringify(prevMem.map), { expirationTtl: 4 * 86400 }); } catch (_) {}
+    }
+  }
+  return { prev: prevMem.map, pending: need().length };
+}
+async function usQuotes(env, symbols) {
+  const [prices, day] = await Promise.all([tossBatch(env, '/api/v1/prices', symbols), usDay(env).catch(() => null)]);
+  let prev = {}, pending = 0;
+  if (day) ({ prev, pending } = await usPrev(env, day, symbols));
+  const now = Date.now();
+  return {
+    open: day ? day.sessions.some(([a, b]) => now >= a && now < b) : false,
+    day: day ? day.date : null,
+    pending,
+    items: prices.map(p => {
+      const price = Number(p.lastPrice), pc = prev[p.symbol] || null;
+      return { code: p.symbol, price, prev: pc, change: pc ? price - pc : null, rate: pc ? (price - pc) / pc * 100 : null, time: p.timestamp ? Date.parse(p.timestamp) : null };
+    }),
+  };
+}
+async function tossMeta(env, symbols) {
+  const r = await tossBatch(env, '/api/v1/stocks', symbols);
+  return { items: r.map(x => ({ code: x.symbol, name: x.name, market: x.market, shares: Number(x.sharesOutstanding) || null })) };
+}
+async function tossFx(env) {
+  const r = await toss(env, '/api/v1/exchange-rate', { baseCurrency: 'USD', quoteCurrency: 'KRW' });
+  return { rate: Number(r.midRate) || Number(r.rate), buy: Number(r.rate), time: r.validFrom ? Date.parse(r.validFrom) : Date.now() };
+}
+async function tossChart(env, symbol) {
+  const r = await toss(env, '/api/v1/candles', { symbol, interval: '1m', count: '200' });
+  const points = ((r && r.candles) || []).map(c => ({ t: Date.parse(c.timestamp), p: Number(c.closePrice) })).filter(x => x.t && x.p).sort((a, b) => a.t - b.t);
+  return { points };
+}
+
 // ---------- short in-memory cache so many viewers share one KIS call ----------
 const memo = new Map();
 async function cached(key, ttlMs, fn) {
@@ -258,9 +406,25 @@ export default {
     const url = new URL(req.url);
     try {
       if (url.pathname === '/health') {
-        return json({ ok: !!(env.KIS_APPKEY && env.KIS_APPSECRET), env: mode || env.KIS_ENV || 'auto', kv: !!env.TOKENS,
+        return json({ ok: !!(env.KIS_APPKEY && env.KIS_APPSECRET), env: mode || env.KIS_ENV || 'auto', kv: !!env.TOKENS, toss: hasToss(env),
           missing: ['KIS_APPKEY', 'KIS_APPSECRET'].filter(k => !env[k]) }, 200, h);
       }
+      // ----- 토스증권 -----
+      if (['/us', '/meta', '/fx', '/tchart'].includes(url.pathname)) {
+        if (!hasToss(env)) return json({ error: 'TOSS_CLIENT_ID와 TOSS_CLIENT_SECRET를 Worker 설정에 등록하세요' }, 501, h);
+        const symOk = x => /^[A-Za-z0-9.\-]{1,12}$/.test(x);
+        if (url.pathname === '/fx') return json(await cached('fx', 30000, () => tossFx(env)), 200, h);
+        if (url.pathname === '/tchart') {
+          const sym = url.searchParams.get('symbol') || '';
+          if (!symOk(sym)) return json({ error: 'symbol을 넣으세요' }, 400, h);
+          return json(await cached('tc:' + sym, 30000, () => tossChart(env, sym)), 200, h);
+        }
+        const symbols = [...new Set((url.searchParams.get('symbols') || '').split(',').map(x => x.trim()).filter(symOk))];
+        if (!symbols.length || symbols.length > 200) return json({ error: 'symbols에 종목을 1~200개 넣으세요' }, 400, h);
+        if (url.pathname === '/meta') return json(await cached('meta:' + symbols.join(','), 6 * 3600 * 1000, () => tossMeta(env, symbols)), 200, h);
+        return json(await cached('us:' + symbols.join(','), 2000, () => usQuotes(env, symbols)), 200, h);
+      }
+      // ----- 한국투자증권 -----
       if (!env.KIS_APPKEY || !env.KIS_APPSECRET) return json({ error: 'KIS_APPKEY와 KIS_APPSECRET를 Worker 설정에 등록하세요' }, 500, h);
       if (url.pathname === '/index') return json(await cached('index', 2000, () => indexes(env)), 200, h);
       if (url.pathname === '/quotes') {
@@ -275,7 +439,7 @@ export default {
         if (!/^[0-9A-Z]{6}$/.test(code)) return json({ error: 'code에 6자리 종목코드를 넣으세요' }, 400, h);
         return json(await cached('c:' + code, 30000, () => chart(env, code)), 200, h);
       }
-      return json({ error: '없는 경로예요', paths: ['/health', '/index', '/quotes?codes=005930', '/chart?code=005930'] }, 404, h);
+      return json({ error: '없는 경로예요', paths: ['/health', '/index', '/quotes?codes=005930', '/chart?code=005930', '/us?symbols=AAPL', '/meta?symbols=AAPL,005930', '/fx', '/tchart?symbol=AAPL'] }, 404, h);
     } catch (e) {
       return json({ error: String(e.message || e) }, 502, h);
     }
