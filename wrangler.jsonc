@@ -4,6 +4,8 @@
   "main": "worker.js",
   "compatibility_date": "2025-09-01",
   "workers_dev": true,
+  // 한국투자증권 서버와 가까운 곳에서 실행해 응답을 빠르게 해요
+  "placement": { "mode": "smart" },
   // 대시보드에서 직접 추가한 값을 배포할 때 지우지 않아요
   "keep_vars": true,
   "observability": { "enabled": true },
