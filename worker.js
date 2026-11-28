@@ -5,7 +5,7 @@
 //   KIS_APPSECRET  (Secret)  KIS Developers에서 받은 앱시크릿
 //   KIS_ENV        (Text)    "real"(실전투자 키), "mock"(모의투자 키), "auto"(자동 판별). 없으면 auto
 //   ALLOW_ORIGIN   (Text)    시세를 받아 갈 사이트 주소(쉼표로 여러 개). 없으면 아래 DEFAULT_ORIGINS
-// 선택 (권장): KV 네임스페이스를 TOKENS 라는 이름으로 연결하면 접근 토큰을 하루 동안 재사용해요.
+// KV 네임스페이스 TOKENS: 접근 토큰을 하루 동안 저장해 재사용해요 (wrangler.jsonc에서 자동 생성).
 //
 // 엔드포인트
 //   GET /health                    설정 상태 확인
@@ -26,42 +26,74 @@ let mode = null;
 const modeOf = env => mode || (env.KIS_ENV === 'mock' ? 'mock' : 'real');
 const base = env => BASE[modeOf(env)];
 
-// ---------- access token: memory → KV → issue (KIS allows one issue per minute) ----------
+// ---------- access token: memory → edge cache → KV → issue ----------
+// KIS는 토큰을 1분에 한 번만 발급해 줘요. Worker는 여러 인스턴스로 실행되므로
+// 토큰을 인스턴스 밖(KV, 엣지 캐시)에 저장해서 함께 써야 해요.
 let memToken = null;
 let issuing = null;
-async function getToken(env, force = false) {
-  const now = Date.now();
-  const fresh = t => t && t.token && t.exp - now > 10 * 60 * 1000;
-  if (!force && fresh(memToken)) return memToken.token;
-  if (!force && env.TOKENS) {
-    const t = await env.TOKENS.get('token', 'json');
-    if (fresh(t)) { memToken = t; if (t.mode) mode = t.mode; return t.token; }
+const TOKEN_CACHE_URL = 'https://tickr-kis.internal/kis-token';
+const freshTok = t => t && t.token && t.exp - Date.now() > 10 * 60 * 1000;
+async function readShared(env) {
+  if (env.TOKENS) {
+    try { const t = await env.TOKENS.get('token', 'json'); if (freshTok(t)) return t; } catch (_) {}
   }
+  try {
+    const r = await caches.default.match(TOKEN_CACHE_URL);
+    if (r) { const t = await r.json(); if (freshTok(t)) return t; }
+  } catch (_) {}
+  return null;
+}
+async function writeShared(env, t) {
+  const ttl = Math.max(60, Math.floor((t.exp - Date.now()) / 1000) - 600);
+  const body = JSON.stringify(t);
+  if (env.TOKENS) { try { await env.TOKENS.put('token', body, { expirationTtl: ttl }); } catch (_) {} }
+  try {
+    await caches.default.put(TOKEN_CACHE_URL, new Response(body, { headers: { 'content-type': 'application/json', 'cache-control': 'max-age=' + ttl } }));
+  } catch (_) {}
+}
+const adopt = t => { memToken = t; if (t.mode) mode = t.mode; return t.token; };
+async function issueToken(env) {
+  const fixed = env.KIS_ENV === 'real' || env.KIS_ENV === 'mock';
+  const tries = mode ? [mode] : fixed ? [env.KIS_ENV] : ['real', 'mock'];
+  let lastErr = '';
+  for (const m of tries) {
+    const r = await fetch(BASE[m] + '/oauth2/tokenP', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json; charset=utf-8' },
+      body: JSON.stringify({ grant_type: 'client_credentials', appkey: env.KIS_APPKEY, appsecret: env.KIS_APPSECRET }),
+    }).catch(e => ({ json: async () => ({ msg1: String(e.message || e) }), status: 0 }));
+    const d = await r.json().catch(() => ({}));
+    if (d.access_token) {
+      const exp = d.access_token_token_expired
+        ? Date.parse(d.access_token_token_expired.replace(' ', 'T') + '+09:00')
+        : Date.now() + 23 * 3600 * 1000;
+      const t = { token: d.access_token, exp, mode: m };
+      await writeShared(env, t);
+      return t;
+    }
+    lastErr = d.error_description || d.msg1 || 'HTTP ' + r.status;
+    if (/1분당/.test(lastErr)) break; // 다른 인스턴스가 방금 발급받았어요. 모의투자 서버로 넘어가지 않아요
+  }
+  const e = new Error('토큰 발급 실패: ' + lastErr);
+  e.rateLimited = /1분당/.test(lastErr);
+  throw e;
+}
+async function getToken(env, force = false) {
+  if (!force && freshTok(memToken)) return memToken.token;
+  if (!force) { const t = await readShared(env); if (t) return adopt(t); }
   if (!issuing) {
     issuing = (async () => {
-      const fixed = env.KIS_ENV === 'real' || env.KIS_ENV === 'mock';
-      const tries = mode ? [mode] : fixed ? [env.KIS_ENV] : ['real', 'mock'];
-      let lastErr = '';
-      for (const m of tries) {
-        const r = await fetch(BASE[m] + '/oauth2/tokenP', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json; charset=utf-8' },
-          body: JSON.stringify({ grant_type: 'client_credentials', appkey: env.KIS_APPKEY, appsecret: env.KIS_APPSECRET }),
-        }).catch(e => ({ json: async () => ({ msg1: String(e.message || e) }), status: 0 }));
-        const d = await r.json().catch(() => ({}));
-        if (!d.access_token) { lastErr = d.error_description || d.msg1 || 'HTTP ' + r.status; continue; }
-        mode = m;
-        const exp = d.access_token_token_expired
-          ? Date.parse(d.access_token_token_expired.replace(' ', 'T') + '+09:00')
-          : Date.now() + 23 * 3600 * 1000;
-        memToken = { token: d.access_token, exp, mode: m };
-        if (env.TOKENS) {
-          const ttl = Math.max(60, Math.floor((exp - Date.now()) / 1000) - 600);
-          await env.TOKENS.put('token', JSON.stringify(memToken), { expirationTtl: ttl });
+      try { return adopt(await issueToken(env)); }
+      catch (e) {
+        if (!e.rateLimited) throw e;
+        // 다른 인스턴스가 받은 토큰이 저장될 때까지 잠깐 기다렸다가 다시 읽어요
+        for (let i = 0; i < 3; i++) {
+          await sleep(1200);
+          const t = await readShared(env);
+          if (t && (!force || !memToken || t.token !== memToken.token)) return adopt(t);
         }
-        return memToken.token;
+        throw new Error('한국투자증권 토큰은 1분에 한 번만 발급돼요. 1분 뒤 자동으로 다시 시도해요.');
       }
-      throw new Error('토큰 발급 실패: ' + lastErr);
     })().finally(() => { issuing = null; });
   }
   return issuing;
@@ -137,13 +169,15 @@ async function quotes(env, codes, debug) {
   }
   // 2) 실패하면 종목별 현재가 조회로 대신 (초당 호출 한도를 넘지 않게 나눠서)
   const items = [];
+  let lastErr = '';
   for (let i = 0; i < codes.length; i += 8) {
     const part = await Promise.all(codes.slice(i, i + 8).map(c =>
       kis(env, '/uapi/domestic-stock/v1/quotations/inquire-price', 'FHKST01010100', { FID_COND_MRKT_DIV_CODE: 'J', FID_INPUT_ISCD: c })
-        .then(d => normStock(d.output, c)).catch(() => null)));
+        .then(d => normStock(d.output, c)).catch(e => { lastErr = String(e.message || e); return null; })));
     items.push(...part.filter(Boolean));
     if (i + 8 < codes.length) await sleep(modeOf(env) === 'mock' ? 1100 : 450);
   }
+  if (!items.length) throw new Error(lastErr || '시세를 받지 못했어요');
   return { source: 'inquire-price', items };
 }
 
