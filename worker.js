@@ -249,7 +249,7 @@ const tossId = env => envFind(env, 'TOSS_CLIENT_ID') || swapped(env) || '';
 const tossSecret = env => envFind(env, 'TOSS_CLIENT_SECRET') || (swapped(env) ? env[swapped(env)].trim() : '');
 const hasToss = env => !!(tossId(env) && tossSecret(env));
 // 토스는 키 하나에 유효한 토큰이 1개뿐이라(재발급하면 이전 토큰은 무효), KV에 저장해 함께 써요
-let tossTok = null, tossIssuing = null;
+let tossTok = null, tossIssuing = null, tossFail = null;
 const freshT = t => t && t.token && t.exp - Date.now() > 5 * 60 * 1000;
 async function tossShared(env) {
   if (!env.TOKENS) return null;
@@ -257,6 +257,7 @@ async function tossShared(env) {
 }
 async function tossToken(env, rejected) {
   if (!rejected && freshT(tossTok)) return tossTok.token;
+  if (tossFail && Date.now() < tossFail.until) throw new Error(tossFail.msg);
   const shared = await tossShared(env);
   if (shared && shared.token !== rejected) { tossTok = shared; return shared.token; }
   if (!tossIssuing) {
@@ -267,7 +268,11 @@ async function tossToken(env, rejected) {
         body: new URLSearchParams({ grant_type: 'client_credentials', client_id: tossId(env), client_secret: tossSecret(env) }),
       });
       const d = await r.json().catch(() => ({}));
-      if (!d.access_token) throw new Error('토스 토큰 발급 실패: ' + (d.error_description || d.error || 'HTTP ' + r.status));
+      if (!d.access_token) {
+        // 틀린 키로 계속 시도하지 않게 2분 동안은 다시 묻지 않아요
+        tossFail = { until: Date.now() + 120000, msg: '토스 토큰 발급 실패: ' + (d.error_description || d.error || 'HTTP ' + r.status) };
+        throw new Error(tossFail.msg);
+      }
       const t = { token: d.access_token, exp: Date.now() + (Number(d.expires_in) || 3600) * 1000 };
       tossTok = t;
       if (env.TOKENS) {
