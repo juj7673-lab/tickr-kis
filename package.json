@@ -1,0 +1,22 @@
+{
+  "name": "tickr-kis",
+  "version": "1.0.0",
+  "private": true,
+  "description": "TICKR 시세 터미널용 한국투자증권 Open API 중계 서버 (Cloudflare Worker)",
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  },
+  "cloudflare": {
+    "label": "TICKR 한국 주식 시세 서버",
+    "products": ["Workers"],
+    "bindings": {
+      "KIS_APPKEY": { "description": "한국투자증권 KIS Developers에서 발급받은 앱키 (App Key)" },
+      "KIS_APPSECRET": { "description": "한국투자증권 KIS Developers에서 발급받은 앱시크릿 (App Secret)" },
+      "KIS_ENV": { "description": "그대로 두세요 (auto = 실전/모의투자 자동 판별)" }
+    }
+  }
+}

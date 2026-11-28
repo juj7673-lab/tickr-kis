@@ -1,0 +1,12 @@
+{
+  // TICKR 한국 주식 시세 중계 서버 (한국투자증권 Open API)
+  "name": "tickr-kis",
+  "main": "worker.js",
+  "compatibility_date": "2025-09-01",
+  "workers_dev": true,
+  "observability": { "enabled": true },
+  "vars": {
+    // real = 실전투자 키, mock = 모의투자 키, auto = 자동 판별
+    "KIS_ENV": "auto"
+  }
+}
