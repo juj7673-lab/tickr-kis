@@ -236,7 +236,15 @@ async function chart(env, code) {
 
 // ---------- TOSS (토스증권 Open API) ----------
 const TOSS = 'https://openapi.tossinvest.com';
-const hasToss = env => !!(env.TOSS_CLIENT_ID && env.TOSS_CLIENT_SECRET);
+// 이름의 대소문자·띄어쓰기·밑줄이 조금 달라도 찾아 주고, 값 앞뒤 공백도 지워요
+function envFind(env, want) {
+  const norm = x => String(x).toUpperCase().replace(/[^A-Z0-9]/g, '');
+  for (const k of Object.keys(env)) if (norm(k) === norm(want) && typeof env[k] === 'string' && env[k].trim()) return env[k].trim();
+  return '';
+}
+const tossId = env => envFind(env, 'TOSS_CLIENT_ID');
+const tossSecret = env => envFind(env, 'TOSS_CLIENT_SECRET');
+const hasToss = env => !!(tossId(env) && tossSecret(env));
 // 토스는 키 하나에 유효한 토큰이 1개뿐이라(재발급하면 이전 토큰은 무효), KV에 저장해 함께 써요
 let tossTok = null, tossIssuing = null;
 const freshT = t => t && t.token && t.exp - Date.now() > 5 * 60 * 1000;
@@ -253,7 +261,7 @@ async function tossToken(env, rejected) {
       const r = await fetch(TOSS + '/oauth2/token', {
         method: 'POST',
         headers: { 'content-type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ grant_type: 'client_credentials', client_id: env.TOSS_CLIENT_ID, client_secret: env.TOSS_CLIENT_SECRET }),
+        body: new URLSearchParams({ grant_type: 'client_credentials', client_id: tossId(env), client_secret: tossSecret(env) }),
       });
       const d = await r.json().catch(() => ({}));
       if (!d.access_token) throw new Error('토스 토큰 발급 실패: ' + (d.error_description || d.error || 'HTTP ' + r.status));
@@ -407,6 +415,8 @@ export default {
     try {
       if (url.pathname === '/health') {
         return json({ ok: !!(env.KIS_APPKEY && env.KIS_APPSECRET), env: mode || env.KIS_ENV || 'auto', kv: !!env.TOKENS, toss: hasToss(env),
+          // 등록된 설정 이름만 보여 줘요 (값은 보여 주지 않아요). 이름 오타를 찾는 용도예요
+          names: Object.keys(env).filter(k => typeof env[k] === 'string').sort(),
           missing: ['KIS_APPKEY', 'KIS_APPSECRET'].filter(k => !env[k]) }, 200, h);
       }
       // ----- 토스증권 -----

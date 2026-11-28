@@ -4,6 +4,8 @@
   "main": "worker.js",
   "compatibility_date": "2025-09-01",
   "workers_dev": true,
+  // 대시보드에서 직접 추가한 값을 배포할 때 지우지 않아요
+  "keep_vars": true,
   "observability": { "enabled": true },
   // 접근 토큰 저장소. id를 비워 두면 배포할 때 자동으로 만들어져요
   "kv_namespaces": [{ "binding": "TOKENS" }],
