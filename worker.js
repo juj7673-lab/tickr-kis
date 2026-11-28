@@ -544,9 +544,10 @@ export default {
     try {
       if (url.pathname === '/egress') { // 이 서버가 밖으로 나갈 때 쓰는 IP 주소 확인용
         const ask = u => fetch(u, { cf: { cacheTtl: 0 } }).then(r => r.text()).then(t => t.trim().slice(0, 60)).catch(() => 'error');
-        const v4 = await Promise.all(Array.from({ length: 6 }, (_, i) => ask('https://api.ipify.org/?n=' + i + Date.now())));
-        const any = await Promise.all(Array.from({ length: 3 }, (_, i) => ask('https://api64.ipify.org/?n=' + i + Date.now())));
-        return json({ colo: (req.cf && req.cf.colo) || null, ipv4: [...new Set(v4)], any: [...new Set(any)], at: new Date().toISOString() }, 200, h);
+        // Cloudflare를 거치지 않는 서비스에 물어야 실제로 나가는 주소가 보여요
+        const urls = ['https://checkip.amazonaws.com/', 'https://ifconfig.me/ip', 'https://ipinfo.io/ip', 'https://checkip.amazonaws.com/', 'https://ifconfig.me/ip', 'https://ipinfo.io/ip'];
+        const got = await Promise.all(urls.map((u, i) => ask(u + '?n=' + i + Date.now())));
+        return json({ colo: (req.cf && req.cf.colo) || null, ips: [...new Set(got)], at: new Date().toISOString() }, 200, h);
       }
       if (url.pathname === '/health') {
         return json({ ok: !!(env.KIS_APPKEY && env.KIS_APPSECRET), env: mode || env.KIS_ENV || 'auto', kv: !!env.TOKENS, toss: await hasToss(env),
