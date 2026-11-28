@@ -26,6 +26,7 @@ const BASE = {
   mock: 'https://openapivts.koreainvestment.com:29443',
 };
 const DEFAULT_ORIGINS = ['https://juj7673-lab.github.io', 'null'];
+const KNOWN = ['KIS_APPKEY', 'KIS_APPSECRET', 'KIS_ENV', 'ALLOW_ORIGIN', 'TOSS_CLIENT_ID', 'TOSS_CLIENT_SECRET'];
 const INDEXES = [['0001', '코스피'], ['1001', '코스닥'], ['2001', '코스피200']];
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -242,8 +243,10 @@ function envFind(env, want) {
   for (const k of Object.keys(env)) if (norm(k) === norm(want) && typeof env[k] === 'string' && env[k].trim()) return env[k].trim();
   return '';
 }
-const tossId = env => envFind(env, 'TOSS_CLIENT_ID');
-const tossSecret = env => envFind(env, 'TOSS_CLIENT_SECRET');
+// 이름 칸에 client_id를, 값 칸에 client_secret을 넣은 경우(이름이 tsck_ 로 시작)도 받아 줘요
+const swapped = env => Object.keys(env).find(k => /^tsck_/i.test(k) && typeof env[k] === 'string' && env[k].trim());
+const tossId = env => envFind(env, 'TOSS_CLIENT_ID') || swapped(env) || '';
+const tossSecret = env => envFind(env, 'TOSS_CLIENT_SECRET') || (swapped(env) ? env[swapped(env)].trim() : '');
 const hasToss = env => !!(tossId(env) && tossSecret(env));
 // 토스는 키 하나에 유효한 토큰이 1개뿐이라(재발급하면 이전 토큰은 무효), KV에 저장해 함께 써요
 let tossTok = null, tossIssuing = null;
@@ -415,8 +418,8 @@ export default {
     try {
       if (url.pathname === '/health') {
         return json({ ok: !!(env.KIS_APPKEY && env.KIS_APPSECRET), env: mode || env.KIS_ENV || 'auto', kv: !!env.TOKENS, toss: hasToss(env),
-          // 등록된 설정 이름만 보여 줘요 (값은 보여 주지 않아요). 이름 오타를 찾는 용도예요
-          names: Object.keys(env).filter(k => typeof env[k] === 'string').sort(),
+          // 등록된 설정 이름만 보여 줘요 (값은 절대 보여 주지 않고, 모르는 이름은 가려요). 이름 오타를 찾는 용도예요
+          names: Object.keys(env).filter(k => typeof env[k] === 'string').sort().map(k => KNOWN.includes(k) ? k : k.slice(0, 4) + '…(' + k.length + '자)'),
           missing: ['KIS_APPKEY', 'KIS_APPSECRET'].filter(k => !env[k]) }, 200, h);
       }
       // ----- 토스증권 -----
