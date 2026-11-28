@@ -248,7 +248,7 @@ async function getTossCreds(env, fresh) {
   if (!fresh && Date.now() - tossCredsAt < 60000) return tossCreds;
   let c = null;
   if (env.TOKENS) {
-    try { const v = await env.TOKENS.get('toss-creds', 'json'); if (v && v.id && v.secret) c = { id: v.id, secret: v.secret, stored: true }; } catch (_) {}
+    try { const v = await env.TOKENS.get('toss-creds', 'json'); if (v && v.id && v.secret) c = { id: v.id, secret: v.secret, auth: v.auth, stored: true }; } catch (_) {}
   }
   if (!c) {
     const id = envFind(env, 'TOSS_CLIENT_ID'), secret = envFind(env, 'TOSS_CLIENT_SECRET');
@@ -258,15 +258,27 @@ async function getTossCreds(env, fresh) {
   return c;
 }
 const hasToss = async env => !!(await getTossCreds(env));
-async function tossTokenRequest(id, secret) {
-  const r = await fetch(TOSS + '/oauth2/token', {
-    method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ grant_type: 'client_credentials', client_id: id, client_secret: secret }),
-  }).catch(e => ({ status: 0, json: async () => ({ error: String(e.message || e) }) }));
-  const d = await r.json().catch(() => ({}));
-  if (!d.access_token) return { ok: false, err: d.error_description || d.error || 'HTTP ' + r.status };
-  return { ok: true, tok: { token: d.access_token, exp: Date.now() + (Number(d.expires_in) || 3600) * 1000 } };
+// 토큰 요청. 공식 예시는 본문에 client_id/secret을 담지만, 그 방식이 거절되고
+// HTTP Basic 인증 헤더로만 되는 경우가 있어서 둘 다 시도해요
+async function tossTokenRequest(id, secret, prefer) {
+  const methods = prefer === 'basic' ? ['basic', 'body'] : ['body', 'basic'];
+  const errs = [];
+  for (const m of methods) {
+    const headers = { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' };
+    const form = { grant_type: 'client_credentials' };
+    if (m === 'basic') headers.authorization = 'Basic ' + btoa(id + ':' + secret);
+    else { form.client_id = id; form.client_secret = secret; }
+    const r = await fetch(TOSS + '/oauth2/token', { method: 'POST', headers, body: new URLSearchParams(form) })
+      .catch(e => ({ status: 0, text: async () => JSON.stringify({ error: String(e.message || e) }) }));
+    const raw = await r.text().catch(() => '');
+    let d = {};
+    try { d = JSON.parse(raw); } catch (_) {}
+    if (d.access_token) return { ok: true, auth: m, tok: { token: d.access_token, exp: Date.now() + (Number(d.expires_in) || 3600) * 1000 } };
+    const e = d.error && typeof d.error === 'object' ? [d.error.code, d.error.message].filter(Boolean).join(' ') : [d.error, d.error_description].filter(Boolean).join(' ');
+    errs.push(`${m}: HTTP ${r.status} ${e || raw.slice(0, 120)}`.trim());
+    if (r.status === 403 || r.status === 429 || r.status === 0) break; // IP 차단·한도·연결 실패는 방식을 바꿔도 같아요
+  }
+  return { ok: false, err: errs.join(' / ') };
 }
 async function saveTossToken(env, t) {
   tossTok = t;
@@ -290,7 +302,7 @@ async function tossToken(env, rejected) {
     tossIssuing = (async () => {
       const c = await getTossCreds(env);
       if (!c) throw new Error('토스 키가 아직 없어요');
-      const r = await tossTokenRequest(c.id, c.secret);
+      const r = await tossTokenRequest(c.id, c.secret, c.auth);
       if (!r.ok) {
         // 틀린 키로 계속 시도하지 않게 2분 동안은 다시 묻지 않아요
         tossFail = { until: Date.now() + 120000, msg: '토스 토큰 발급 실패: ' + r.err };
@@ -439,19 +451,25 @@ async function setupPost(req, env) {
   const looksId = x => /^tsck_/i.test(x);
   const pairs = looksId(b) && !looksId(a) ? [[b, a], [a, b]] : [[a, b], [b, a]];
   let err = '';
+  const tried = [];
   for (const [id, secret] of pairs) {
     const r = await tossTokenRequest(id, secret);
     if (r.ok) {
-      await env.TOKENS.put('toss-creds', JSON.stringify({ id, secret, savedAt: Date.now() }));
-      tossCreds = { id, secret, stored: true }; tossCredsAt = Date.now(); tossFail = null;
+      await env.TOKENS.put('toss-creds', JSON.stringify({ id, secret, auth: r.auth, savedAt: Date.now() }));
+      tossCreds = { id, secret, auth: r.auth, stored: true }; tossCredsAt = Date.now(); tossFail = null;
       await saveTossToken(env, r.tok);
-      try { await env.TOKENS.delete('setup-attempts'); } catch (_) {}
+      try { await env.TOKENS.delete('setup-attempts'); await env.TOKENS.delete('setup-last'); } catch (_) {}
       return [200, { ok: true }];
     }
+    tried.push((looksId(id) ? 'id=tsck_…' : 'id=?') + `(${id.length}자) secret(${secret.length}자) → ${r.err}`);
     err = r.err;
+    if (/HTTP (403|429|0)\b/.test(r.err)) break;
   }
+  // 원인 파악용 기록: 오류 내용과 글자 수만 남기고, 키 값은 남기지 않아요
+  try { await env.TOKENS.put('setup-last', JSON.stringify({ at: new Date().toISOString(), tried }), { expirationTtl: 86400 }); } catch (_) {}
   att.n++;
   try { await env.TOKENS.put('setup-attempts', JSON.stringify(att), { expirationTtl: 900 }); } catch (_) {}
+  if (/HTTP 403\b/.test(err)) return [400, { error: '토스가 이 서버에서 오는 접속을 막았어요. 토스증권 Open API 설정의 "허용 IP" 때문일 수 있어요. (' + err + ')' }];
   return [400, { error: '토스가 이 키를 확인하지 못했어요. 값을 다시 복사해서 넣어 주세요. (' + err + ')' }];
 }
 const SETUP_HTML = `<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -526,6 +544,7 @@ export default {
     try {
       if (url.pathname === '/health') {
         return json({ ok: !!(env.KIS_APPKEY && env.KIS_APPSECRET), env: mode || env.KIS_ENV || 'auto', kv: !!env.TOKENS, toss: await hasToss(env),
+          setupLast: env.TOKENS ? await env.TOKENS.get('setup-last', 'json').catch(() => null) : null,
           missing: ['KIS_APPKEY', 'KIS_APPSECRET'].filter(k => !env[k]) }, 200, h);
       }
       // ----- 토스증권 -----
