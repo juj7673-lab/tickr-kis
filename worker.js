@@ -699,8 +699,9 @@ export default {
     try {
       const auth = await getAuth(env);
       if (url.pathname === '/health') {
-        return json({ ok: !!(env.KIS_APPKEY && env.KIS_APPSECRET), env: mode || env.KIS_ENV || 'auto', kv: !!env.TOKENS, us: true, auth: !!auth, toss: await hasToss(env),
-          setupLast: env.TOKENS ? await env.TOKENS.get('setup-last', 'json').catch(() => null) : null,
+        const [tossOk, setupLast] = await Promise.all([hasToss(env), env.TOKENS ? env.TOKENS.get('setup-last', 'json').catch(() => null) : null]);
+        return json({ ok: !!(env.KIS_APPKEY && env.KIS_APPSECRET), env: mode || env.KIS_ENV || 'auto', kv: !!env.TOKENS, us: true, auth: !!auth, toss: tossOk,
+          setupLast,
           missing: ['KIS_APPKEY', 'KIS_APPSECRET'].filter(k => !env[k]) }, 200, h);
       }
       if (url.pathname === '/toss/status') { // 토스 연결 상태만 알려 줘요 (토스 데이터는 내보내지 않아요)
