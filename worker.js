@@ -17,6 +17,7 @@
 //   GET /us?symbols=AAPL,MSFT,...    미국 종목 시세 · 시가총액 · 환율, 최대 20개
 //   GET /uschart?symbol=AAPL         미국 종목 1분봉 120개
 //   GET /setup · /toss/status        토스증권 연결(고정 IP 중계 서버 경유) 페이지와 연결 상태
+//   GET /ws?t=<로그인 토큰>           토스 실시간 체결 웹소켓 (비밀번호 잠금이 켜져 있어야 열려요)
 
 const BASE = {
   real: 'https://openapi.koreainvestment.com:9443',
@@ -396,6 +397,40 @@ async function toss(env, path, params) {
   e.status = 429;
   throw e;
 }
+// ---------- 토스 실시간 체결 (웹소켓 중계) ----------
+// 브라우저 ↔ Worker ↔ 고정 IP 서버 ↔ wss://openapi-ws.tossinvest.com/ws/v1
+// 토스 토큰과 중계 키는 Worker가 붙여요. 브라우저에는 전달되지 않아요.
+async function tossWsConnect(env) {
+  const c = await getTossCreds(env);
+  if (!c) throw new Error('토스 키가 아직 없어요');
+  let token = await tossToken(env);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const up = await fetch(relayOf(env, c) + '/ws/v1', { headers: { Upgrade: 'websocket', authorization: 'Bearer ' + token, 'x-relay-key': c.relayKey } });
+    if (up.status === 101 && up.webSocket) return up;
+    if (up.status === 401 && attempt === 0) { // 토큰이 바뀌었을 수 있어요
+      if (tossTok && tossTok.token === token) tossTok = null;
+      token = await tossToken(env, token);
+      continue;
+    }
+    const body = await up.text().catch(() => '');
+    throw new Error('토스 실시간 연결 실패: HTTP ' + up.status + ' ' + body.slice(0, 120));
+  }
+  throw new Error('토스 실시간 연결 실패');
+}
+async function tossWsCheck(env) { // 연결만 확인하고 바로 끊어요 (데이터는 내보내지 않아요)
+  const up = await tossWsConnect(env);
+  const ws = up.webSocket;
+  ws.accept();
+  const got = await new Promise(resolve => {
+    const t = setTimeout(() => resolve('응답 없음'), 4000);
+    ws.addEventListener('message', e => { clearTimeout(t); resolve(String(e.data).slice(0, 60)); });
+    ws.addEventListener('close', () => { clearTimeout(t); resolve('바로 끊김'); });
+    try { ws.send('PING'); } catch (_) { clearTimeout(t); resolve('보내기 실패'); }
+  });
+  try { ws.close(1000, 'check done'); } catch (_) {}
+  return got;
+}
+
 // ---------- short in-memory cache so many viewers share one KIS call ----------
 const memo = new Map();
 async function cached(key, ttlMs, fn) {
@@ -602,6 +637,19 @@ export default {
       catch (e) { return json({ error: String(e.message || e) }, 500, h); }
     }
     if (req.method !== 'GET') return json({ error: 'GET만 지원해요' }, 405, h);
+    if (url.pathname === '/ws') { // 토스 실시간 체결. 로그인 토큰은 주소의 t 값으로 받아요 (브라우저 웹소켓은 헤더를 못 붙여요)
+      try {
+        if ((req.headers.get('upgrade') || '').toLowerCase() !== 'websocket') return json({ error: '웹소켓으로 연결해야 해요.' }, 426, h);
+        const origin = req.headers.get('origin');
+        if (origin && !h['access-control-allow-origin']) return json({ error: '허용되지 않은 사이트예요.' }, 403, h);
+        const a = await getAuth(env);
+        // 토스 데이터는 본인만 볼 수 있어야 해서, 비밀번호 잠금이 켜져 있을 때만 열어요
+        if (!a) return json({ error: '비밀번호 잠금을 먼저 설정해야 해요.' }, 403, h);
+        if (!(await checkToken(a, url.searchParams.get('t') || ''))) return json({ error: '로그인이 필요해요.', login: true }, 401, h);
+        const up = await tossWsConnect(env);
+        return new Response(null, { status: 101, webSocket: up.webSocket });
+      } catch (e) { return json({ error: String(e.message || e) }, 502, h); }
+    }
     try {
       const auth = await getAuth(env);
       if (url.pathname === '/health') {
@@ -611,8 +659,14 @@ export default {
       }
       if (url.pathname === '/toss/status') { // 토스 연결 상태만 알려 줘요 (토스 데이터는 내보내지 않아요)
         if (!(await hasToss(env))) return json({ connected: false, reason: '토스 키가 아직 없어요. /setup 에서 연결하세요.' }, 200, h);
-        try { await tossToken(env); return json({ connected: true }, 200, h); }
+        try { await tossToken(env); }
         catch (e) { return json({ connected: false, reason: String(e.message || e) }, 200, h); }
+        if (url.searchParams.get('ws') !== '1') return json({ connected: true }, 200, h);
+        // 실시간(웹소켓) 경로까지 되는지 확인: PING에 pong이 오면 정상
+        return json(await cached('wscheck', 20000, async () => {
+          try { const got = await tossWsCheck(env); return { connected: true, ws: /pong/.test(got), wsReply: got }; }
+          catch (e) { return { connected: true, ws: false, wsReply: String(e.message || e) }; }
+        }), 200, h);
       }
       if (auth) { // 비밀번호가 설정돼 있으면 로그인한 사람만 시세를 받아요
         const tok = (req.headers.get('authorization') || '').replace(/^Bearer\s+/i, '');
