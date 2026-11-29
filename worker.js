@@ -16,6 +16,7 @@
 //   GET /chart?code=005930           한국 종목 오늘 1분봉, 최근 약 2시간
 //   GET /us?symbols=AAPL,MSFT,...    미국 종목 시세 · 시가총액 · 환율, 최대 20개
 //   GET /uschart?symbol=AAPL         미국 종목 1분봉 120개
+//   GET /snapshot                    마지막으로 받은 전체 시세를 한 번에 (페이지 첫 화면용)
 //   GET /setup · /toss/status        토스증권 연결(고정 IP 중계 서버 경유) 페이지와 연결 상태
 //   GET /ws?t=<로그인 토큰>           토스 실시간 체결 웹소켓 (비밀번호 잠금이 켜져 있어야 열려요)
 
@@ -249,7 +250,7 @@ const kisSym = x => x.replace('.', '/'); // BRK.B → BRK/B
 const usMemo = new Map();
 async function usOne(env, sym, raw) {
   const hit = usMemo.get(sym);
-  if (!raw && hit && Date.now() - hit.t < 2500) return hit.v;
+  if (!raw && hit && Date.now() - hit.t < (usOpenNow() ? 2500 : 5 * 60 * 1000)) return hit.v;
   const g = guessEx(sym);
   const order = usEx.has(sym) ? [usEx.get(sym)] : [g, ...['NAS', 'NYS', 'AMS'].filter(x => x !== g)];
   for (const ex of order) {
@@ -430,6 +431,51 @@ async function tossWsCheck(env) { // 연결만 확인하고 바로 끊어요 (�
   try { ws.close(1000, 'check done'); } catch (_) {}
   return got;
 }
+
+// ---------- 스냅샷: 마지막으로 받은 전체 시세를 한 번에 내주기 ----------
+// 페이지를 열 때마다 종목을 하나씩 다시 묻지 않도록, 받은 시세를 모아 뒀다가 /snapshot 한 번으로 내줘요.
+// 값이 바뀌었을 때만(장이 닫혀 있으면 거의 안 바뀜) 최대 5분에 한 번 KV에 저장해요.
+const snap = { us: {}, kr: {}, idx: null, at: 0, dirty: false, grew: false, savedAt: 0, loaded: false };
+async function snapLoad(env) {
+  if (snap.loaded) return;
+  snap.loaded = true;
+  if (!env.TOKENS) return;
+  try {
+    const v = await env.TOKENS.get('snapshot', 'json');
+    if (!v) return;
+    for (const k of ['us', 'kr']) for (const [code, it] of Object.entries(v[k] || {})) if (!snap[k][code]) snap[k][code] = it;
+    if (!snap.idx && v.idx) snap.idx = v.idx;
+    if (!snap.at) snap.at = v.at || 0;
+  } catch (_) {}
+}
+function snapPut(kind, items) {
+  for (const it of items || []) {
+    if (!it || it.code == null || it.price == null) continue;
+    const old = snap[kind][it.code];
+    const merged = { ...(old || {}) };
+    for (const [k, v] of Object.entries(it)) if (v != null) merged[k] = v; // 시가총액처럼 가끔만 오는 값은 유지해요
+    if (!old) snap.grew = true; // 처음 보는 종목이 생겼어요
+    if (!old || old.price !== merged.price || old.prev !== merged.prev || old.cap !== merged.cap) snap.dirty = true;
+    snap[kind][it.code] = merged;
+  }
+  snap.at = Date.now();
+}
+function snapSave(env, ctx) {
+  if (!snap.dirty || !env.TOKENS) return;
+  // 평소에는 5분에 한 번, 처음 채워지는 동안(새 종목이 늘어날 때)은 15초에 한 번까지 저장해요
+  const since = Date.now() - snap.savedAt;
+  if (since < (snap.grew ? 15000 : 5 * 60 * 1000)) return;
+  snap.savedAt = Date.now(); snap.dirty = false; snap.grew = false;
+  const p = env.TOKENS.put('snapshot', JSON.stringify({ us: snap.us, kr: snap.kr, idx: snap.idx, at: snap.at })).catch(() => {});
+  if (ctx && ctx.waitUntil) ctx.waitUntil(p);
+}
+// 장이 닫혀 있을 때는 값이 안 바뀌므로 같은 질문에 오래 기억한 답을 줘요
+function hourIn(tz) {
+  const p = new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'short', hour: 'numeric', hour12: false }).formatToParts(new Date());
+  return { wd: p.find(x => x.type === 'weekday').value, h: +p.find(x => x.type === 'hour').value % 24 };
+}
+const usOpenNow = () => { const { wd, h } = hourIn('America/New_York'); return wd !== 'Sat' && wd !== 'Sun' && h >= 4 && h < 20; };
+const krOpenNow = () => { const { wd, h } = hourIn('Asia/Seoul'); return wd !== 'Sat' && wd !== 'Sun' && h >= 8 && h < 20; };
 
 // ---------- short in-memory cache so many viewers share one KIS call ----------
 const memo = new Map();
@@ -616,7 +662,7 @@ const json = (body, status, headers) => new Response(JSON.stringify(body), {
 });
 
 export default {
-  async fetch(req, env) {
+  async fetch(req, env, ctx) {
     const h = cors(req, env);
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: h });
     const url = new URL(req.url);
@@ -674,7 +720,18 @@ export default {
       }
       // ----- 한국투자증권 -----
       if (!env.KIS_APPKEY || !env.KIS_APPSECRET) return json({ error: 'KIS_APPKEY와 KIS_APPSECRET를 Worker 설정에 등록하세요' }, 500, h);
-      if (url.pathname === '/index') return json(await cached('index', 2000, () => indexes(env)), 200, h);
+      await snapLoad(env);
+      if (url.pathname === '/snapshot') { // 마지막으로 받은 전체 시세 (한 번에)
+        return json({ us: Object.values(snap.us), kr: Object.values(snap.kr), idx: snap.idx || [], at: snap.at }, 200, h);
+      }
+      const krTtl = krOpenNow() ? 2000 : 60000, usTtl = usOpenNow() ? 2000 : 60000;
+      if (url.pathname === '/index') {
+        const r = await cached('index', krTtl, () => indexes(env));
+        const good = (r.items || []).filter(x => x.price != null);
+        if (good.length && JSON.stringify(good) !== JSON.stringify(snap.idx)) { if (!snap.idx) snap.grew = true; snap.idx = good; snap.dirty = true; snap.at = Date.now(); }
+        snapSave(env, ctx);
+        return json(r, 200, h);
+      }
       if (url.pathname === '/quotes') {
         const codes = [...new Set((url.searchParams.get('codes') || '').split(',').map(s => s.trim().toUpperCase()).filter(c => /^[0-9A-Z]{6}$/.test(c)))];
         if (!codes.length || codes.length > 30) return json({ error: 'codes에 6자리 종목코드를 1~30개 넣으세요' }, 400, h);
@@ -682,15 +739,21 @@ export default {
         if (debug) return json(await quotes(env, codes, true), 200, h);
         if (url.searchParams.get('detail') === '1') { // 종목별 조회: 시가총액 포함 (느려서 가끔만 호출)
           if (codes.length > 25) return json({ error: 'detail은 한 번에 25개까지예요' }, 400, h);
-          return json(await cached('qd:' + codes.join(','), 10 * 60 * 1000, () => quotes(env, codes, false, true)), 200, h);
+          const rd = await cached('qd:' + codes.join(','), 10 * 60 * 1000, () => quotes(env, codes, false, true));
+          snapPut('kr', rd.items.map(({ name, ...rest }) => rest)); snapSave(env, ctx);
+          return json(rd, 200, h);
         }
-        return json(await cached('q:' + codes.join(','), 2000, () => quotes(env, codes, false)), 200, h);
+        const rq = await cached('q:' + codes.join(','), krTtl, () => quotes(env, codes, false));
+        snapPut('kr', rq.items); snapSave(env, ctx);
+        return json(rq, 200, h);
       }
       if (url.pathname === '/us') {
         const symbols = [...new Set((url.searchParams.get('symbols') || '').split(',').map(x => x.trim().toUpperCase()).filter(x => /^[A-Z][A-Z0-9.]{0,7}$/.test(x)))];
         if (!symbols.length || symbols.length > 20) return json({ error: 'symbols에 미국 종목을 1~20개 넣으세요' }, 400, h);
         if (url.searchParams.get('debug') === '1') return json(await usOne(env, symbols[0], true), 200, h);
-        return json(await cached('us:' + symbols.join(','), 2000, () => usQuotes(env, symbols)), 200, h);
+        const ru = await cached('us:' + symbols.join(','), usTtl, () => usQuotes(env, symbols));
+        snapPut('us', ru.items); snapSave(env, ctx);
+        return json(ru, 200, h);
       }
       if (url.pathname === '/uschart') {
         const sym = (url.searchParams.get('symbol') || '').toUpperCase();
