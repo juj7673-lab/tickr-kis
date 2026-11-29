@@ -14,6 +14,7 @@
 //   GET /chart?code=005930           한국 종목 오늘 1분봉, 최근 약 2시간
 //   GET /us?symbols=AAPL,MSFT,...    미국 종목 시세 · 시가총액 · 환율, 최대 20개
 //   GET /uschart?symbol=AAPL         미국 종목 1분봉 120개
+//   GET /setup · /toss/status        토스증권 연결(고정 IP 중계 서버 경유) 페이지와 연결 상태
 
 const BASE = {
   real: 'https://openapi.koreainvestment.com:9443',
@@ -295,6 +296,104 @@ async function usChart(env, sym) {
   return { points };
 }
 
+// ---------- TOSS (토스증권 Open API) ----------
+// 토스는 등록된 허용 IP에서만 접속을 받아요. Cloudflare는 나가는 주소가 매번 바뀌므로,
+// 고정 IP 서버(중계 서버, kis-worker/relay/)를 거쳐서 토스에 접속해요.
+//   Worker → https://<고정 IP 서버>  (X-Relay-Key 로 본인 확인) → openapi.tossinvest.com
+// 토스 데이터 이용 정책(제3자 배포 금지) 때문에, 로그인 잠금을 붙이기 전에는 토스 데이터를 내보내는 경로를 열지 않아요.
+const DEFAULT_RELAY = 'https://168-110-61-138.sslip.io';
+const relayOf = (env, c) => ((c && c.relay) || env.TOSS_RELAY || DEFAULT_RELAY).replace(/\/+$/, '');
+// 토스 키와 중계 키는 연결 페이지(/setup)에서 저장한 값(KV)을 써요
+let tossCreds = null, tossCredsAt = 0;
+async function getTossCreds(env, fresh) {
+  if (!fresh && Date.now() - tossCredsAt < 60000) return tossCreds;
+  let c = null;
+  if (env.TOKENS) {
+    try { const v = await env.TOKENS.get('toss-creds', 'json'); if (v && v.id && v.secret && v.relayKey) c = { ...v, stored: true }; } catch (_) {}
+  }
+  tossCreds = c; tossCredsAt = Date.now();
+  return c;
+}
+const hasToss = async env => !!(await getTossCreds(env));
+// 토큰 요청. 공식 예시는 본문에 client_id/secret을 담지만, 그 방식이 거절되고
+// HTTP Basic 인증 헤더로만 되는 경우가 있어서 둘 다 시도해요
+async function tossTokenRequest(relay, relayKey, id, secret, prefer) {
+  const methods = prefer === 'basic' ? ['basic', 'body'] : ['body', 'basic'];
+  const errs = [];
+  for (const m of methods) {
+    const headers = { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json', 'x-relay-key': relayKey };
+    const form = { grant_type: 'client_credentials' };
+    if (m === 'basic') headers.authorization = 'Basic ' + btoa(id + ':' + secret);
+    else { form.client_id = id; form.client_secret = secret; }
+    const r = await fetch(relay + '/oauth2/token', { method: 'POST', headers, body: new URLSearchParams(form) })
+      .catch(e => ({ status: 0, text: async () => JSON.stringify({ error: String(e.message || e) }) }));
+    const raw = await r.text().catch(() => '');
+    let d = {};
+    try { d = JSON.parse(raw); } catch (_) {}
+    if (d.access_token) return { ok: true, auth: m, tok: { token: d.access_token, exp: Date.now() + (Number(d.expires_in) || 3600) * 1000 } };
+    const e = d.error && typeof d.error === 'object' ? [d.error.code, d.error.message].filter(Boolean).join(' ') : [d.error, d.error_description].filter(Boolean).join(' ');
+    errs.push(`${m}: HTTP ${r.status} ${e || raw.slice(0, 120)}`.trim());
+    if (r.status === 403 || r.status === 429 || r.status === 0) break; // IP 차단·한도·연결 실패는 방식을 바꿔도 같아요
+  }
+  return { ok: false, err: errs.join(' / ') };
+}
+async function saveTossToken(env, t) {
+  tossTok = t;
+  if (env.TOKENS) {
+    try { await env.TOKENS.put('toss-token', JSON.stringify(t), { expirationTtl: Math.max(60, Math.floor((t.exp - Date.now()) / 1000)) }); } catch (_) {}
+  }
+}
+// 토스는 키 하나에 유효한 토큰이 1개뿐이라(재발급하면 이전 토큰은 무효), KV에 저장해 함께 써요
+let tossTok = null, tossIssuing = null, tossFail = null;
+const freshT = t => t && t.token && t.exp - Date.now() > 5 * 60 * 1000;
+async function tossShared(env) {
+  if (!env.TOKENS) return null;
+  try { const t = await env.TOKENS.get('toss-token', 'json'); return freshT(t) ? t : null; } catch (_) { return null; }
+}
+async function tossToken(env, rejected) {
+  if (!rejected && freshT(tossTok)) return tossTok.token;
+  if (tossFail && Date.now() < tossFail.until) throw new Error(tossFail.msg);
+  const shared = await tossShared(env);
+  if (shared && shared.token !== rejected) { tossTok = shared; return shared.token; }
+  if (!tossIssuing) {
+    tossIssuing = (async () => {
+      const c = await getTossCreds(env);
+      if (!c) throw new Error('토스 키가 아직 없어요');
+      const r = await tossTokenRequest(relayOf(env, c), c.relayKey, c.id, c.secret, c.auth);
+      if (!r.ok) {
+        // 틀린 키로 계속 시도하지 않게 2분 동안은 다시 묻지 않아요
+        tossFail = { until: Date.now() + 120000, msg: '토스 토큰 발급 실패: ' + r.err };
+        throw new Error(tossFail.msg);
+      }
+      await saveTossToken(env, r.tok);
+      return r.tok.token;
+    })().finally(() => { tossIssuing = null; });
+  }
+  return tossIssuing;
+}
+async function toss(env, path, params) {
+  let token = await tossToken(env);
+  const c = await getTossCreds(env);
+  const url = relayOf(env, c) + path + (params ? '?' + new URLSearchParams(params) : '');
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const r = await fetch(url, { headers: { authorization: 'Bearer ' + token, accept: 'application/json', 'x-relay-key': c.relayKey } });
+    const d = await r.json().catch(() => null);
+    if (r.ok && d) return d.result;
+    if (r.status === 401 && attempt === 0) { // 다른 인스턴스가 토큰을 새로 받았을 수 있어요
+      if (tossTok && tossTok.token === token) tossTok = null;
+      token = await tossToken(env, token);
+      continue;
+    }
+    if (r.status === 429) { await sleep(Math.min(3, Number(r.headers.get('retry-after')) || 1) * 1000); continue; }
+    const err = d && d.error;
+    const e = new Error('토스 ' + ((err && (err.code || err)) || 'HTTP ' + r.status) + (err && err.message ? ': ' + err.message : ''));
+    e.status = r.status;
+    throw e;
+  }
+  const e = new Error('토스 요청 한도를 넘었어요. 잠시 뒤 다시 시도해요.');
+  e.status = 429;
+  throw e;
+}
 // ---------- short in-memory cache so many viewers share one KIS call ----------
 const memo = new Map();
 async function cached(key, ttlMs, fn) {
@@ -306,6 +405,92 @@ async function cached(key, ttlMs, fn) {
   if (memo.size > 200) memo.delete(memo.keys().next().value);
   return p;
 }
+
+// ---------- /setup: 토스 키를 브라우저에서 한 번에 등록 ----------
+async function setupPost(req, env) {
+  if (!env.TOKENS) return [500, { error: '저장소(KV)가 연결돼 있지 않아서 저장할 수 없어요.' }];
+  const origin = req.headers.get('origin');
+  if (origin && origin !== new URL(req.url).origin) return [403, { error: '이 페이지에서만 등록할 수 있어요.' }];
+  const body = await req.json().catch(() => null);
+  const a = String((body && body.a) || '').trim(), b = String((body && body.b) || '').trim();
+  const relayKey = String((body && body.relayKey) || '').trim();
+  const relay = relayOf(env, null);
+  if (!/^[A-Za-z0-9]{16,128}$/.test(relayKey)) return [400, { error: '중계 키를 다시 확인해 주세요. 서버 설치가 끝났을 때 화면에 나온 값이에요.' }];
+  if (!a || !b || a === b || a.length > 300 || b.length > 300) return [400, { error: '두 칸에 서로 다른 값을 각각 넣어 주세요.' }];
+  const cur = await getTossCreds(env, true);
+  if (cur && cur.stored && a !== cur.id && b !== cur.id) return [409, { error: '이미 다른 토스 키로 연결돼 있어요. 같은 client_id의 새 시크릿으로만 바꿀 수 있어요.' }];
+  let att = null;
+  try { att = await env.TOKENS.get('setup-attempts', 'json'); } catch (_) {}
+  if (!att || Date.now() - att.t > 10 * 60 * 1000) att = { n: 0, t: Date.now() };
+  if (att.n >= 6) return [429, { error: '시도가 너무 많았어요. 10분 뒤에 다시 해 주세요.' }];
+  // 두 값을 어느 칸에 넣었든 맞는 순서를 찾아요
+  const looksId = x => /^tsck_/i.test(x);
+  const pairs = looksId(b) && !looksId(a) ? [[b, a], [a, b]] : [[a, b], [b, a]];
+  let err = '';
+  const tried = [];
+  for (const [id, secret] of pairs) {
+    const r = await tossTokenRequest(relay, relayKey, id, secret);
+    if (r.ok) {
+      await env.TOKENS.put('toss-creds', JSON.stringify({ id, secret, auth: r.auth, relay, relayKey, savedAt: Date.now() }));
+      tossCreds = { id, secret, auth: r.auth, relay, relayKey, stored: true }; tossCredsAt = Date.now(); tossFail = null;
+      await saveTossToken(env, r.tok);
+      try { await env.TOKENS.delete('setup-attempts'); await env.TOKENS.delete('setup-last'); } catch (_) {}
+      return [200, { ok: true }];
+    }
+    tried.push((looksId(id) ? 'id=tsck_…' : 'id=?') + `(${id.length}자) secret(${secret.length}자) → ${r.err}`);
+    err = r.err;
+    if (/HTTP (403|429|0)\b/.test(r.err)) break;
+  }
+  // 원인 파악용 기록: 오류 내용과 글자 수만 남기고, 키 값은 남기지 않아요
+  try { await env.TOKENS.put('setup-last', JSON.stringify({ at: new Date().toISOString(), tried }), { expirationTtl: 86400 }); } catch (_) {}
+  att.n++;
+  try { await env.TOKENS.put('setup-attempts', JSON.stringify(att), { expirationTtl: 900 }); } catch (_) {}
+  if (/HTTP 403 forbidden/.test(err)) return [400, { error: '중계 서버가 중계 키를 받아 주지 않았어요. 서버 설치 화면에 나온 중계 키를 그대로 붙여 넣었는지 확인해 주세요.' }];
+  if (/HTTP 403\b/.test(err)) return [400, { error: '토스가 중계 서버의 접속을 막았어요. 토스증권 설정 > Open API > 허용 IP 관리에 중계 서버 IP가 등록돼 있는지 확인해 주세요. (' + err + ')' }];
+  if (/HTTP 0\b|HTTP 5\d\d/.test(err)) return [400, { error: '중계 서버에 연결하지 못했어요. 서버 설치가 끝났는지, 80·443 포트가 열려 있는지 확인해 주세요. (' + err + ')' }];
+  return [400, { error: '토스가 이 키를 확인하지 못했어요. 값을 다시 복사해서 넣어 주세요. (' + err + ')' }];
+}
+const SETUP_HTML = `<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TICKR 토스증권 연결</title>
+<style>
+:root{color-scheme:dark}*{box-sizing:border-box}
+body{margin:0;background:#07090b;color:#d7dde0;font:16px/1.6 system-ui,"Apple SD Gothic Neo","Malgun Gothic",sans-serif;padding:24px 16px}
+main{max-width:520px;margin:0 auto;display:flex;flex-direction:column;gap:16px}
+h1{font-size:20px;margin:0}.brand{background:#ffa028;color:#1a0f00;font:600 13px ui-monospace,monospace;padding:2px 8px;letter-spacing:.08em;align-self:flex-start}
+p{margin:0;color:#9aa8b0;font-size:14px}
+label{display:flex;flex-direction:column;gap:6px;font-weight:600}
+label small{font-weight:400;color:#9aa8b0}
+input{font:16px ui-monospace,monospace;padding:10px;background:#0d1114;border:1px solid #2a363e;color:#fff;border-radius:4px;width:100%}
+input:focus{outline:2px solid #ffa028}
+button{font:600 16px inherit;padding:12px;background:#ffa028;color:#1a0f00;border:0;border-radius:4px;cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+#msg{padding:12px;border-radius:4px;font-size:15px}
+#msg.ok{background:#11301f;color:#7dffb2}#msg.err{background:#3a1418;color:#ff9aa3}#msg.info{background:#11171b;color:#d7dde0}
+a{color:#ffa028}
+</style></head><body><main>
+<span class="brand">TICKR</span>
+<h1>토스증권 키 연결</h1>
+<p>값 세 개를 아래에 붙여 넣고 버튼을 누르세요. 토스 값 두 개는 칸이 바뀌어도 알아서 맞춰요.</p>
+<div id="msg" class="info">상태를 확인하는 중이에요…</div>
+<form id="f" autocomplete="off">
+<main style="gap:14px">
+<label>① 중계 키 <small>서버 설치가 끝났을 때 화면에 나온 값</small><input id="k" type="password" autocomplete="off" spellcheck="false" autocapitalize="off"></label>
+<label>② 토스 client_id <small>보통 tsck_ 로 시작하는 값</small><input id="a" autocomplete="off" spellcheck="false" autocapitalize="off"></label>
+<label>③ 토스 client_secret <small>비밀 값. 입력하면 가려져요</small><input id="b" type="password" autocomplete="off" spellcheck="false" autocapitalize="off"></label>
+<button id="go" type="submit">저장하고 연결하기</button>
+</main></form>
+<p>값은 내 Cloudflare 계정에만 저장되고, 내 중계 서버를 거쳐 토스증권에 맞는 키인지 확인할 때만 쓰여요.</p>
+</main><script>
+const $=id=>document.getElementById(id),msg=(t,c)=>{$('msg').textContent=t;$('msg').className=c};
+const done=()=>{$('msg').textContent='토스증권과 연결됐어요! 이 창은 닫아도 돼요.';$('msg').className='ok'};
+fetch('/health').then(r=>r.json()).then(h=>{h.toss?done():msg('아직 토스 키가 연결되지 않았어요.','info')}).catch(()=>msg('서버 상태를 확인하지 못했어요.','err'));
+$('f').addEventListener('submit',async e=>{e.preventDefault();const a=$('a').value.trim(),b=$('b').value.trim(),relayKey=$('k').value.trim();
+if(!a||!b||!relayKey){msg('세 칸을 모두 채워 주세요.','err');return}
+$('go').disabled=true;msg('토스증권에 확인하는 중이에요…','info');
+try{const r=await fetch('/setup',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({a,b,relayKey})});const d=await r.json();
+if(d.ok){$('a').value='';$('b').value='';$('k').value='';done()}else msg(d.error||'저장하지 못했어요.','err')}catch(_){msg('서버에 연결하지 못했어요. 잠시 뒤 다시 해 주세요.','err')}
+$('go').disabled=false});
+</script></body></html>`;
 
 // ---------- HTTP ----------
 function cors(req, env) {
@@ -324,11 +509,27 @@ export default {
     const h = cors(req, env);
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: h });
     const url = new URL(req.url);
+    if (url.pathname === '/setup') {
+      if (req.method === 'POST') {
+        try { const [st, body] = await setupPost(req, env); return json(body, st, {}); }
+        catch (e) { return json({ error: String(e.message || e) }, 500, {}); }
+      }
+      return new Response(SETUP_HTML, { headers: {
+        'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer',
+        'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'none'; base-uri 'none'",
+      } });
+    }
     if (req.method !== 'GET') return json({ error: 'GET만 지원해요' }, 405, h);
     try {
       if (url.pathname === '/health') {
-        return json({ ok: !!(env.KIS_APPKEY && env.KIS_APPSECRET), env: mode || env.KIS_ENV || 'auto', kv: !!env.TOKENS, us: true,
+        return json({ ok: !!(env.KIS_APPKEY && env.KIS_APPSECRET), env: mode || env.KIS_ENV || 'auto', kv: !!env.TOKENS, us: true, toss: await hasToss(env),
+          setupLast: env.TOKENS ? await env.TOKENS.get('setup-last', 'json').catch(() => null) : null,
           missing: ['KIS_APPKEY', 'KIS_APPSECRET'].filter(k => !env[k]) }, 200, h);
+      }
+      if (url.pathname === '/toss/status') { // 토스 연결 상태만 알려 줘요 (토스 데이터는 내보내지 않아요)
+        if (!(await hasToss(env))) return json({ connected: false, reason: '토스 키가 아직 없어요. /setup 에서 연결하세요.' }, 200, h);
+        try { await tossToken(env); return json({ connected: true }, 200, h); }
+        catch (e) { return json({ connected: false, reason: String(e.message || e) }, 200, h); }
       }
       // ----- 한국투자증권 -----
       if (!env.KIS_APPKEY || !env.KIS_APPSECRET) return json({ error: 'KIS_APPKEY와 KIS_APPSECRET를 Worker 설정에 등록하세요' }, 500, h);
