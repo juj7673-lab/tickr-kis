@@ -8,7 +8,9 @@
 // KV 네임스페이스 TOKENS: 접근 토큰을 하루 동안 저장해 재사용해요 (wrangler.jsonc에서 자동 생성).
 //
 // 엔드포인트 (모두 한국투자증권 Open API)
-//   GET /health                      설정 상태 확인
+//   GET /health                      설정 상태 확인 (공개)
+//   POST /auth/setup · /auth/login · /auth/reset   비밀번호 만들기 · 로그인 · 재설정
+//   아래 시세 엔드포인트는 비밀번호를 만든 뒤에는 로그인 토큰이 있어야 응답해요
 //   GET /index                       코스피 · 코스닥 · 코스피200 지수
 //   GET /quotes?codes=005930,...     한국 종목 시세, 최대 30개 (&detail=1 이면 시가총액 포함, 최대 25개)
 //   GET /chart?code=005930           한국 종목 오늘 1분봉, 최근 약 2시간
@@ -499,11 +501,78 @@ if(d.ok){$('a').value='';$('b').value='';$('k').value='';done()}else msg(d.error
 $('go').disabled=false});
 </script></body></html>`;
 
+// ---------- 비밀번호 잠금 ----------
+// 비밀번호를 만들면 시세 엔드포인트는 로그인 토큰이 있어야 응답해요.
+// 비밀번호는 소금을 친 해시로만 KV에 저장하고, 토큰은 서버 비밀키로 서명해요 (30일 유효).
+const enc = new TextEncoder();
+const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
+const unb64 = x => Uint8Array.from(atob(x), c => c.charCodeAt(0));
+const safeEq = (a, b) => { if (a.length !== b.length) return false; let r = 0; for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i); return r === 0; };
+async function pwHash(password, saltB64) {
+  const key = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits']);
+  return b64(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: unb64(saltB64), iterations: 2000 }, key, 256));
+}
+async function sign(keyB64, msg) {
+  const k = await crypto.subtle.importKey('raw', unb64(keyB64), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return b64(await crypto.subtle.sign('HMAC', k, enc.encode(msg))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+let authMem, authMemAt = 0;
+async function getAuth(env, fresh) {
+  if (!fresh && authMem !== undefined && Date.now() - authMemAt < 30000) return authMem;
+  let a = null;
+  if (env.TOKENS) { try { a = await env.TOKENS.get('auth', 'json'); } catch (_) { return authMem || null; } }
+  authMem = a && a.hash && a.key ? a : null; authMemAt = Date.now();
+  return authMem;
+}
+async function makeToken(a) { const body = 'v1.' + (Date.now() + 30 * 86400 * 1000); return body + '.' + await sign(a.key, body); }
+async function checkToken(a, tok) {
+  const m = /^(v1\.(\d+))\.([A-Za-z0-9_-]+)$/.exec(tok || '');
+  if (!m || +m[2] < Date.now()) return false;
+  return safeEq(m[3], await sign(a.key, m[1]));
+}
+async function setPassword(env, password) {
+  const salt = b64(crypto.getRandomValues(new Uint8Array(16)));
+  const a = { salt, hash: await pwHash(password, salt), key: b64(crypto.getRandomValues(new Uint8Array(32))), at: Date.now() };
+  await env.TOKENS.put('auth', JSON.stringify(a));
+  authMem = a; authMemAt = Date.now();
+  return a;
+}
+async function authPost(req, env, path) {
+  if (!env.TOKENS) return [500, { error: '저장소(KV)가 연결돼 있지 않아요.' }];
+  const body = (await req.json().catch(() => null)) || {};
+  const pw = String(body.password || '');
+  const attKey = 'att:' + (req.headers.get('cf-connecting-ip') || 'unknown');
+  let att = null;
+  try { att = await env.TOKENS.get(attKey, 'json'); } catch (_) {}
+  if (!att || Date.now() - att.t > 10 * 60 * 1000) att = { n: 0, t: Date.now() };
+  if (att.n >= 8) return [429, { error: '시도가 너무 많았어요. 10분 뒤에 다시 해 주세요.' }];
+  const fail = async (status, error) => { att.n++; try { await env.TOKENS.put(attKey, JSON.stringify(att), { expirationTtl: 900 }); } catch (_) {} return [status, { error }]; };
+  const badPw = pw.length < 8 || pw.length > 200;
+  const cur = await getAuth(env, true);
+  if (path === '/auth/setup') {
+    if (cur) return [409, { error: '이미 비밀번호가 설정돼 있어요. 로그인해 주세요.' }];
+    if (badPw) return [400, { error: '비밀번호는 8자 이상으로 정해 주세요.' }];
+    return [200, { ok: true, token: await makeToken(await setPassword(env, pw)) }];
+  }
+  if (path === '/auth/login') {
+    if (!cur) return [409, { error: '아직 비밀번호가 없어요.' }];
+    if (safeEq(await pwHash(pw, cur.salt), cur.hash)) return [200, { ok: true, token: await makeToken(cur) }];
+    return fail(401, '비밀번호가 맞지 않아요.');
+  }
+  if (path === '/auth/reset') { // 비밀번호를 잊었을 때: 한국투자증권 앱시크릿으로 본인 확인
+    const sec = String(body.appsecret || '').trim();
+    if (!sec || !env.KIS_APPSECRET || !safeEq(sec, String(env.KIS_APPSECRET).trim())) return fail(401, '앱시크릿이 맞지 않아요.');
+    if (badPw) return [400, { error: '새 비밀번호는 8자 이상으로 정해 주세요.' }];
+    return [200, { ok: true, token: await makeToken(await setPassword(env, pw)) }];
+  }
+  return [404, { error: '없는 경로예요' }];
+}
+
 // ---------- HTTP ----------
 function cors(req, env) {
   const origin = req.headers.get('origin');
   const allowed = env.ALLOW_ORIGIN ? env.ALLOW_ORIGIN.split(',').map(s => s.trim()) : DEFAULT_ORIGINS;
-  const h = { 'access-control-allow-methods': 'GET, OPTIONS', 'access-control-max-age': '86400', vary: 'origin' };
+  const h = { 'access-control-allow-methods': 'GET, POST, OPTIONS', 'access-control-allow-headers': 'authorization, content-type', 'access-control-max-age': '86400', vary: 'origin' };
   if (origin && (allowed.includes('*') || allowed.includes(origin))) h['access-control-allow-origin'] = origin;
   return h;
 }
@@ -526,10 +595,17 @@ export default {
         'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'none'; base-uri 'none'",
       } });
     }
+    if (req.method === 'POST' && url.pathname.startsWith('/auth/')) {
+      const origin = req.headers.get('origin');
+      if (origin && !h['access-control-allow-origin']) return json({ error: '허용되지 않은 사이트예요.' }, 403, h);
+      try { const [st, body] = await authPost(req, env, url.pathname); return json(body, st, h); }
+      catch (e) { return json({ error: String(e.message || e) }, 500, h); }
+    }
     if (req.method !== 'GET') return json({ error: 'GET만 지원해요' }, 405, h);
     try {
+      const auth = await getAuth(env);
       if (url.pathname === '/health') {
-        return json({ ok: !!(env.KIS_APPKEY && env.KIS_APPSECRET), env: mode || env.KIS_ENV || 'auto', kv: !!env.TOKENS, us: true, toss: await hasToss(env),
+        return json({ ok: !!(env.KIS_APPKEY && env.KIS_APPSECRET), env: mode || env.KIS_ENV || 'auto', kv: !!env.TOKENS, us: true, auth: !!auth, toss: await hasToss(env),
           setupLast: env.TOKENS ? await env.TOKENS.get('setup-last', 'json').catch(() => null) : null,
           missing: ['KIS_APPKEY', 'KIS_APPSECRET'].filter(k => !env[k]) }, 200, h);
       }
@@ -537,6 +613,10 @@ export default {
         if (!(await hasToss(env))) return json({ connected: false, reason: '토스 키가 아직 없어요. /setup 에서 연결하세요.' }, 200, h);
         try { await tossToken(env); return json({ connected: true }, 200, h); }
         catch (e) { return json({ connected: false, reason: String(e.message || e) }, 200, h); }
+      }
+      if (auth) { // 비밀번호가 설정돼 있으면 로그인한 사람만 시세를 받아요
+        const tok = (req.headers.get('authorization') || '').replace(/^Bearer\s+/i, '');
+        if (!(await checkToken(auth, tok))) return json({ error: '로그인이 필요해요.', login: true }, 401, h);
       }
       // ----- 한국투자증권 -----
       if (!env.KIS_APPKEY || !env.KIS_APPSECRET) return json({ error: 'KIS_APPKEY와 KIS_APPSECRET를 Worker 설정에 등록하세요' }, 500, h);
