@@ -323,7 +323,7 @@ async function tossTokenRequest(relay, relayKey, id, secret, prefer) {
   for (const m of methods) {
     const headers = { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json', 'x-relay-key': relayKey };
     const form = { grant_type: 'client_credentials' };
-    if (m === 'basic') headers.authorization = 'Basic ' + btoa(id + ':' + secret);
+    if (m === 'basic') headers.authorization = 'Basic ' + btoa(String.fromCharCode(...new TextEncoder().encode(id + ':' + secret)));
     else { form.client_id = id; form.client_secret = secret; }
     const r = await fetch(relay + '/oauth2/token', { method: 'POST', headers, body: new URLSearchParams(form) })
       .catch(e => ({ status: 0, text: async () => JSON.stringify({ error: String(e.message || e) }) }));
@@ -412,8 +412,15 @@ async function setupPost(req, env) {
   const origin = req.headers.get('origin');
   if (origin && origin !== new URL(req.url).origin) return [403, { error: '이 페이지에서만 등록할 수 있어요.' }];
   const body = await req.json().catch(() => null);
-  const a = String((body && body.a) || '').trim(), b = String((body && body.b) || '').trim();
-  const relayKey = String((body && body.relayKey) || '').trim();
+  // 복사할 때 딸려 오는 공백·줄바꿈·보이지 않는 글자는 지워요
+  const clean = x => String(x || '').replace(/[\s\u00A0\u200B-\u200D\u2060\uFEFF]/g, '');
+  const a = clean(body && body.a), b = clean(body && body.b);
+  // 영문·숫자·기호가 아닌 글자(예: 가려진 값의 ●●●, …)가 섞여 있으면 진짜 키가 아니에요
+  const odd = x => /[^\x21-\x7E]/.test(x);
+  if (odd(a) || odd(b)) {
+    return [400, { error: (odd(a) ? '② client_id' : '③ client_secret') + ' 칸에 키가 아닌 글자(●, … 같은 가림 표시나 한글)가 섞여 있어요. 화면에 가려진 채로 보이는 값을 복사하면 이렇게 돼요. 토스증권 설정 > Open API에서 "복사" 버튼으로 다시 복사해 주세요. 시크릿이 더 이상 보이지 않으면 재발급해야 해요.' }];
+  }
+  const relayKey = clean(body && body.relayKey);
   const relay = relayOf(env, null);
   if (!/^[A-Za-z0-9]{16,128}$/.test(relayKey)) return [400, { error: '중계 키를 다시 확인해 주세요. 서버 설치가 끝났을 때 화면에 나온 값이에요.' }];
   if (!a || !b || a === b || a.length > 300 || b.length > 300) return [400, { error: '두 칸에 서로 다른 값을 각각 넣어 주세요.' }];
