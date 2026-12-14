@@ -16,6 +16,7 @@
 //   GET /chart?code=005930           한국 종목 오늘 1분봉, 최근 약 2시간
 //   GET /us?symbols=AAPL,MSFT,...    미국 종목 시세 · 시가총액 · 환율, 최대 20개
 //   GET /uschart?symbol=AAPL         미국 종목 1분봉 120개
+//   GET /candles?code=005930&p=D|W|M (&idx=1 지수) · /uscandles?symbol=AAPL&p=D|W|M   일봉 · 주봉 · 월봉
 //   GET /snapshot                    마지막으로 받은 전체 시세를 한 번에 (페이지 첫 화면용)
 //   GET /setup · /toss/status        토스증권 연결(고정 IP 중계 서버 경유) 페이지와 연결 상태
 //   GET /ws?t=<로그인 토큰>           토스 실시간 체결 웹소켓 (비밀번호 잠금이 켜져 있어야 열려요)
@@ -432,6 +433,60 @@ async function tossWsCheck(env) { // 연결만 확인하고 바로 끊어요 (�
   return got;
 }
 
+// ---------- 기간별 시세: 일봉 · 주봉 · 월봉 ----------
+// 한국투자증권은 한 번에 최대 100개(지수는 더 적게)만 줘서, 날짜를 거슬러 올라가며 여러 번 물어요.
+const ymd = d => d.toISOString().slice(0, 10).replace(/-/g, '');
+const dayBefore = s8 => ymd(new Date(Date.UTC(+s8.slice(0, 4), +s8.slice(4, 6) - 1, +s8.slice(6, 8)) - 86400000));
+const WANT = { D: 400, W: 300, M: 200 }; // 200일선까지 그리려면 일봉이 넉넉히 필요해요
+async function krCandles(env, code, period, isIndex) {
+  const rows = new Map();
+  let end = ymd(new Date(Date.now() + 9 * 3600 * 1000));
+  const span = period === 'D' ? 150 : period === 'W' ? 700 : 3000; // 한 번에 물어볼 날짜 범위(일)
+  for (let i = 0; i < 10 && rows.size < WANT[period]; i++) {
+    const e = new Date(Date.UTC(+end.slice(0, 4), +end.slice(4, 6) - 1, +end.slice(6, 8)));
+    const start = ymd(new Date(e.getTime() - span * 86400000));
+    const d = isIndex
+      ? await kis(env, '/uapi/domestic-stock/v1/quotations/inquire-daily-indexchartprice', 'FHKUP03500100',
+        { FID_COND_MRKT_DIV_CODE: 'U', FID_INPUT_ISCD: code, FID_INPUT_DATE_1: start, FID_INPUT_DATE_2: end, FID_PERIOD_DIV_CODE: period })
+      : await kis(env, '/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice', 'FHKST03010100',
+        { FID_COND_MRKT_DIV_CODE: 'J', FID_INPUT_ISCD: code, FID_INPUT_DATE_1: start, FID_INPUT_DATE_2: end, FID_PERIOD_DIV_CODE: period, FID_ORG_ADJ_PRC: '0' });
+    let oldest = null, added = 0;
+    for (const r of Array.isArray(d.output2) ? d.output2 : []) {
+      const dt = r.stck_bsop_date, c = Number(isIndex ? r.bstp_nmix_prpr : r.stck_clpr);
+      if (!dt || !c) continue;
+      if (!rows.has(dt)) added++;
+      rows.set(dt, { d: dt, o: Number(isIndex ? r.bstp_nmix_oprc : r.stck_oprc) || c, h: Number(isIndex ? r.bstp_nmix_hgpr : r.stck_hgpr) || c, l: Number(isIndex ? r.bstp_nmix_lwpr : r.stck_lwpr) || c, c, v: Number(r.acml_vol) || 0 });
+      if (!oldest || dt < oldest) oldest = dt;
+    }
+    if (!added || !oldest) break;
+    end = dayBefore(oldest);
+    await sleep(modeOf(env) === 'mock' ? 600 : 80);
+  }
+  return { period, rows: [...rows.values()].sort((a, b) => (a.d < b.d ? -1 : 1)) };
+}
+async function usCandles(env, sym, period) {
+  await loadUsEx(env);
+  const ex = usEx.get(sym) || guessEx(sym);
+  const rows = new Map();
+  let bymd = '';
+  for (let i = 0; i < 5 && rows.size < WANT[period]; i++) {
+    const d = await kis(env, '/uapi/overseas-price/v1/quotations/dailyprice', 'HHDFS76240000',
+      { AUTH: '', EXCD: ex, SYMB: kisSym(sym), GUBN: { D: '0', W: '1', M: '2' }[period], BYMD: bymd, MODP: '1' });
+    let oldest = null, added = 0;
+    for (const r of Array.isArray(d.output2) ? d.output2 : []) {
+      const dt = r.xymd, c = Number(r.clos);
+      if (!dt || !c) continue;
+      if (!rows.has(dt)) added++;
+      rows.set(dt, { d: dt, o: Number(r.open) || c, h: Number(r.high) || c, l: Number(r.low) || c, c, v: Number(r.tvol) || 0 });
+      if (!oldest || dt < oldest) oldest = dt;
+    }
+    if (!added || !oldest) break;
+    bymd = dayBefore(oldest);
+    await sleep(modeOf(env) === 'mock' ? 600 : 80);
+  }
+  return { period, rows: [...rows.values()].sort((a, b) => (a.d < b.d ? -1 : 1)) };
+}
+
 // ---------- 스냅샷: 마지막으로 받은 전체 시세를 한 번에 내주기 ----------
 // 페이지를 열 때마다 종목을 하나씩 다시 묻지 않도록, 받은 시세를 모아 뒀다가 /snapshot 한 번으로 내줘요.
 // 값이 바뀌었을 때만(장이 닫혀 있으면 거의 안 바뀜) 최대 5분에 한 번 KV에 저장해요.
@@ -755,6 +810,18 @@ export default {
         const ru = await cached('us:' + symbols.join(','), usTtl, () => usQuotes(env, symbols));
         snapPut('us', ru.items); snapSave(env, ctx);
         return json(ru, 200, h);
+      }
+      if (url.pathname === '/candles' || url.pathname === '/uscandles') { // 일봉 · 주봉 · 월봉
+        const period = (url.searchParams.get('p') || 'D').toUpperCase();
+        if (!WANT[period]) return json({ error: 'p는 D, W, M 중 하나예요' }, 400, h);
+        if (url.pathname === '/uscandles') {
+          const sym = (url.searchParams.get('symbol') || '').toUpperCase();
+          if (!/^[A-Z][A-Z0-9.]{0,7}$/.test(sym)) return json({ error: 'symbol을 넣으세요' }, 400, h);
+          return json(await cached('ucd:' + period + sym, 5 * 60 * 1000, () => usCandles(env, sym, period)), 200, h);
+        }
+        const code = (url.searchParams.get('code') || '').toUpperCase(), isIndex = url.searchParams.get('idx') === '1';
+        if (!(isIndex ? /^[0-9]{4}$/ : /^[0-9A-Z]{6}$/).test(code)) return json({ error: 'code를 확인하세요' }, 400, h);
+        return json(await cached('kcd:' + period + (isIndex ? 'I' : '') + code, 5 * 60 * 1000, () => krCandles(env, code, period, isIndex)), 200, h);
       }
       if (url.pathname === '/uschart') {
         const sym = (url.searchParams.get('symbol') || '').toUpperCase();
