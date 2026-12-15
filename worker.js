@@ -17,6 +17,7 @@
 //   GET /us?symbols=AAPL,MSFT,...    미국 종목 시세 · 시가총액 · 환율, 최대 20개
 //   GET /uschart?symbol=AAPL         미국 종목 1분봉 120개
 //   GET /candles?code=005930&p=D|W|M (&idx=1 지수) · /uscandles?symbol=AAPL&p=D|W|M   일봉 · 주봉 · 월봉
+//   GET /macrocandles?id=SPX&p=D|W|M   지표의 일 · 주 · 월봉
 //   GET /macro                       대시보드 지표: 지수 · VIX · 달러 인덱스 · 환율 · 금 · 유가 · 국채 금리 (30일 흐름 포함)
 //   GET /snapshot                    마지막으로 받은 전체 시세를 한 번에 (페이지 첫 화면용)
 //   GET /setup · /toss/status        토스증권 연결(고정 IP 중계 서버 경유) 페이지와 연결 상태
@@ -505,17 +506,35 @@ const MACRO = [
 ];
 // 달러 인덱스는 한국투자증권에 없어서, 공식 산식대로 6개 환율에서 계산해요
 const DXY_FX = [['FX@EUR', -0.576], ['FX@JPY', 0.136], ['FX@GBP', -0.119], ['FX@CAD', 0.091], ['FX@SEK', 0.042], ['FX@CHF', 0.036]];
+// 봉 하나를 정리해요. 시가·고가·저가가 비어 있는 자료(금리·환율 일부)는 전날 종가를 시가로 삼아요
+function fixBar(r, prevC) {
+  const c = r.c, o = r.o || prevC || c;
+  return { d: r.d, o, h: Math.max(r.h || 0, o, c), l: Math.min(r.l || Infinity, o, c), c };
+}
+async function macroFetch(env, m, code, period, start, end) {
+  const d = await kis(env, '/uapi/overseas-price/v1/quotations/inquire-daily-chartprice', 'FHKST03030100',
+    { FID_COND_MRKT_DIV_CODE: m, FID_INPUT_ISCD: code, FID_INPUT_DATE_1: start, FID_INPUT_DATE_2: end, FID_PERIOD_DIV_CODE: period });
+  const rows = (Array.isArray(d.output2) ? d.output2 : [])
+    .map(r => ({ d: r.stck_bsop_date, c: Number(r.ovrs_nmix_prpr), o: Number(r.ovrs_nmix_oprc), h: Number(r.ovrs_nmix_hgpr), l: Number(r.ovrs_nmix_lwpr) }))
+    .filter(r => r.d && r.c).sort((a, b) => (a.d < b.d ? -1 : 1));
+  return { o1: d.output1 || {}, rows };
+}
 async function macroOne(env, m, code) {
   const end = ymd(new Date(Date.now() + 9 * 3600 * 1000)), start = ymd(new Date(Date.now() - 50 * 86400000));
-  const d = await kis(env, '/uapi/overseas-price/v1/quotations/inquire-daily-chartprice', 'FHKST03030100',
-    { FID_COND_MRKT_DIV_CODE: m, FID_INPUT_ISCD: code, FID_INPUT_DATE_1: start, FID_INPUT_DATE_2: end, FID_PERIOD_DIV_CODE: 'D' });
-  const o = d.output1 || {};
-  const rows = (Array.isArray(d.output2) ? d.output2 : []).map(r => ({ d: r.stck_bsop_date, c: Number(r.ovrs_nmix_prpr) })).filter(r => r.d && r.c).sort((a, b) => (a.d < b.d ? -1 : 1));
+  const { o1: o, rows: raw } = await macroFetch(env, m, code, 'D', start, end);
+  const rows = raw.map((r, i) => fixBar(r, i ? raw[i - 1].c : null));
   const price = Number(o.ovrs_nmix_prpr) || (rows.length ? rows[rows.length - 1].c : null);
   let prev = Number(o.ovrs_nmix_prdy_clpr) || null;
   if (!prev && price != null && o.ovrs_nmix_prdy_vrss) prev = price - signed(Number(o.ovrs_nmix_prdy_vrss), o.prdy_vrss_sign);
   if (!prev && rows.length > 1) prev = rows[rows.length - 2].c;
   return { price, prev, rows };
+}
+const dxyCalc = vals => 50.14348112 * vals.reduce((acc, [v, w]) => acc * Math.pow(v, w), 1);
+function dxyRows(series) { // series: [[rows, weight], ...] → 날짜가 모두 있는 날만, 종가 기준 봉
+  const maps = series.map(([rows, w]) => [new Map(rows.map(r => [r.d, r.c])), w]);
+  const dates = series[0][0].map(r => r.d).filter(dt => maps.every(([mp]) => mp.has(dt)));
+  const closes = dates.map(dt => ({ d: dt, c: +dxyCalc(maps.map(([mp, w]) => [mp.get(dt), w])).toFixed(3) }));
+  return closes.map((r, i) => fixBar(r, i ? closes[i - 1].c : null));
 }
 async function macro(env) {
   const jobs = [...MACRO.filter(x => x.code).map(x => [x.id, x.m, x.code]), ...DXY_FX.map(([c]) => [c, 'X', c])];
@@ -525,25 +544,51 @@ async function macro(env) {
     if (i + 5 < jobs.length) await sleep(modeOf(env) === 'mock' ? 1100 : 300);
   }
   const items = [];
+  const bars = rows => rows.slice(-30).map(r => [r.o, r.h, r.l, r.c]); // 최근 30일 봉: [시, 고, 저, 종]
   for (const def of MACRO) {
     const base = { id: def.id, name: def.name, note: def.note || '', kind: def.kind || 'price', dp: def.dp == null ? 3 : def.dp };
     if (def.id === 'DXY') {
       const fx = DXY_FX.map(([c, w]) => [got[c], w]);
       if (fx.some(([g]) => !g || !g.price || !g.prev)) continue;
-      const calc = vals => 50.14348112 * vals.reduce((acc, [v, w]) => acc * Math.pow(v, w), 1);
-      const price = calc(fx.map(([g, w]) => [g.price, w])), prev = calc(fx.map(([g, w]) => [g.prev, w]));
+      const price = dxyCalc(fx.map(([g, w]) => [g.price, w])), prev = dxyCalc(fx.map(([g, w]) => [g.prev, w]));
       if (!(price > 60 && price < 160)) continue; // 환율 표기가 예상과 다르면 틀린 값을 보여 주지 않아요
-      const maps = fx.map(([g, w]) => [new Map(g.rows.map(r => [r.d, r.c])), w]);
-      const dates = fx[0][0].rows.map(r => r.d).filter(dt => maps.every(([mp]) => mp.has(dt)));
-      items.push({ ...base, price, prev, spark: dates.slice(-30).map(dt => +calc(maps.map(([mp, w]) => [mp.get(dt), w])).toFixed(3)) });
+      items.push({ ...base, price, prev, cs: bars(dxyRows(fx.map(([g, w]) => [g.rows, w]))) });
       continue;
     }
     const g = got[def.id];
     if (!g || g.price == null) continue;
-    items.push({ ...base, price: g.price, prev: g.prev, spark: g.rows.slice(-30).map(r => r.c) });
+    items.push({ ...base, price: g.price, prev: g.prev, cs: bars(g.rows) });
   }
   if (!items.length) throw new Error('지표를 받지 못했어요');
   return { items, at: Date.now() };
+}
+// 지표의 일 · 주 · 월봉 (카드를 눌렀을 때 여는 큰 차트용)
+async function macroSeries(env, m, code, period, want) {
+  const rows = new Map();
+  let end = ymd(new Date(Date.now() + 9 * 3600 * 1000));
+  const span = period === 'D' ? 140 : period === 'W' ? 650 : 2800;
+  for (let i = 0; i < 6 && rows.size < want; i++) {
+    const e = new Date(Date.UTC(+end.slice(0, 4), +end.slice(4, 6) - 1, +end.slice(6, 8)));
+    const got = await macroFetch(env, m, code, period, ymd(new Date(e.getTime() - span * 86400000)), end);
+    let added = 0;
+    for (const r of got.rows) { if (!rows.has(r.d)) added++; rows.set(r.d, r); }
+    if (!added) break;
+    end = dayBefore(got.rows[0].d);
+    await sleep(modeOf(env) === 'mock' ? 600 : 80);
+  }
+  return [...rows.values()].sort((a, b) => (a.d < b.d ? -1 : 1));
+}
+async function macroCandles(env, id, period) {
+  const def = MACRO.find(x => x.id === id);
+  if (!def) throw new Error('모르는 지표예요');
+  if (id === 'DXY') { // 6개 환율을 각각 받아 계산해요 (호출이 많아서 봉 수를 줄여요)
+    const want = { D: 260, W: 180, M: 120 }[period];
+    const series = [];
+    for (const [c, w] of DXY_FX) series.push([await macroSeries(env, 'X', c, period, want), w]);
+    return { period, closeOnly: true, rows: dxyRows(series) };
+  }
+  const raw = await macroSeries(env, def.m, def.code, period, WANT[period]);
+  return { period, rows: raw.map((r, i) => fixBar(r, i ? raw[i - 1].c : null)) };
 }
 
 // ---------- 스냅샷: 마지막으로 받은 전체 시세를 한 번에 내주기 ----------
@@ -841,6 +886,11 @@ export default {
         return json({ us: Object.values(snap.us), kr: Object.values(snap.kr), idx: snap.idx || [], macro: snap.macro, at: snap.at }, 200, h);
       }
       const krTtl = krOpenNow() ? 2000 : 60000, usTtl = usOpenNow() ? 2000 : 60000;
+      if (url.pathname === '/macrocandles') {
+        const period = (url.searchParams.get('p') || 'D').toUpperCase(), id = (url.searchParams.get('id') || '').toUpperCase();
+        if (!WANT[period] || !MACRO.some(x => x.id === id)) return json({ error: 'id와 p를 확인하세요' }, 400, h);
+        return json(await cached('mcd:' + period + id, 5 * 60 * 1000, () => macroCandles(env, id, period)), 200, h);
+      }
       if (url.pathname === '/macro') { // 대시보드 지표 카드 (1분마다 새로 받아요)
         const rm = await cached('macro', 60000, () => macro(env));
         if (!snap.macro || snap.macro.at !== rm.at) { if (!snap.macro) snap.grew = true; snap.macro = rm; snap.dirty = true; }
