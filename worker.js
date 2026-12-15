@@ -19,6 +19,7 @@
 //   GET /candles?code=005930&p=D|W|M (&idx=1 지수) · /uscandles?symbol=AAPL&p=D|W|M   일봉 · 주봉 · 월봉
 //   GET /macrocandles?id=SPX&p=D|W|M   지표의 일 · 주 · 월봉
 //   GET /macro                       대시보드 지표: 지수 · VIX · 달러 인덱스 · 환율 · 금 · 유가 · 국채 금리 (30일 흐름 포함)
+//   GET /upbit/market/all · /upbit/ticker · /upbit/candles/...   업비트 공개 시세 조회 대행
 //   GET /snapshot                    마지막으로 받은 전체 시세를 한 번에 (페이지 첫 화면용)
 //   GET /setup · /toss/status        토스증권 연결(고정 IP 중계 서버 경유) 페이지와 연결 상태
 //   GET /ws?t=<로그인 토큰>           토스 실시간 체결 웹소켓 (비밀번호 잠금이 켜져 있어야 열려요)
@@ -863,6 +864,18 @@ export default {
         return json({ ok: !!(env.KIS_APPKEY && env.KIS_APPSECRET), env: mode || env.KIS_ENV || 'auto', kv: !!env.TOKENS, us: true, auth: !!auth, toss: tossOk,
           setupLast,
           missing: ['KIS_APPKEY', 'KIS_APPSECRET'].filter(k => !env[k]) }, 200, h);
+      }
+      if (url.pathname.startsWith('/upbit/')) { // 업비트 공개 시세 조회를 대신 해 줘요 (웹페이지에서 직접 물으면 10초에 1번으로 제한돼서)
+        const sub = url.pathname.slice(7);
+        if (!/^(market\/all|ticker|candles\/(minutes\/(1|3|5|10|15|30|60|240)|days|weeks|months))$/.test(sub)) return json({ error: '지원하지 않는 경로예요' }, 400, h);
+        if (url.search.length > 3000) return json({ error: '요청이 너무 길어요' }, 400, h);
+        const ttl = sub === 'market/all' ? 10 * 60 * 1000 : sub === 'ticker' ? 1000 : 20000;
+        const data = await cached('up:' + sub + url.search, ttl, async () => {
+          const r = await fetch('https://api.upbit.com/v1/' + sub + url.search, { headers: { accept: 'application/json' } });
+          if (!r.ok) throw new Error('업비트 응답 오류: HTTP ' + r.status);
+          return r.json();
+        });
+        return json(data, 200, h);
       }
       if (url.pathname === '/toss/status') { // 토스 연결 상태만 알려 줘요 (토스 데이터는 내보내지 않아요)
         if (!(await hasToss(env))) return json({ connected: false, reason: '토스 키가 아직 없어요. /setup 에서 연결하세요.' }, 200, h);
