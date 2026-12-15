@@ -786,13 +786,28 @@ export default {
           master: 'https://new.real.download.dws.co.kr/common/master/frgn_code.mst.zip',
         };
         const out = {};
-        await Promise.all(Object.entries(tests).map(async ([k, u]) => {
+        const only = url.searchParams.get('only');
+        const grep = url.searchParams.get('grep');
+        await Promise.all(Object.entries(tests).filter(([k]) => !only || only.split(',').includes(k)).map(async ([k, u]) => {
           try {
-            const r = await fetch(u, { headers: { 'user-agent': 'Mozilla/5.0', accept: '*/*' } });
+            const r = await fetch(u, { headers: { 'user-agent': 'Mozilla/5.0', accept: '*/*' }, signal: AbortSignal.timeout(9000) });
             const buf = await r.arrayBuffer();
             let shape = '';
             if (k.startsWith('yahoo')) { try { const j = JSON.parse(new TextDecoder().decode(buf)); const res = j.chart && j.chart.result && j.chart.result[0]; shape = res ? 'points ' + (res.timestamp || []).length + ' meta ' + Object.keys(res.meta || {}).slice(0, 12).join('|') : JSON.stringify(j).slice(0, 120); } catch (e) { shape = 'not json'; } }
             else if (k.startsWith('stooq')) { const t = new TextDecoder().decode(buf); shape = 'lines ' + t.split('\n').length + ' head ' + t.split('\n')[0].slice(0, 60) + (k === 'stooqq' ? ' syms ' + t.split('\n').slice(1).map(l => l.split(',')[0] + ':' + (l.split(',')[6] && l.split(',')[6] !== 'N/D' ? 'ok' : 'nd')).join(' ') : ''); }
+            if (k === 'master' && r.ok) { // zip 안의 첫 파일을 풀어서, 찾는 말이 들어간 줄만 보여 줘요 (공개된 종목 코드표)
+              try {
+                const dv = new DataView(buf), u8 = new Uint8Array(buf);
+                const method = dv.getUint16(8, true), csize = dv.getUint32(18, true), nlen = dv.getUint16(26, true), xlen = dv.getUint16(28, true);
+                const start = 30 + nlen + xlen;
+                const raw = csize ? u8.slice(start, start + csize) : u8.slice(start);
+                const data = method === 8 ? new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer()) : raw;
+                const text = new TextDecoder('euc-kr').decode(data);
+                const lines = text.split(/\r?\n/);
+                const re = grep ? new RegExp(grep, 'i') : null;
+                shape = { lines: lines.length, sample: lines.slice(0, 3).map(l => l.slice(0, 120)), hits: re ? lines.filter(l => re.test(l)).slice(0, 60).map(l => l.replace(/\s+/g, ' ').slice(0, 110)) : [] };
+              } catch (e) { shape = 'unzip failed: ' + String(e.message || e); }
+            }
             out[k] = { status: r.status, bytes: buf.byteLength, type: r.headers.get('content-type'), shape };
           } catch (e) { out[k] = { err: String(e.message || e).slice(0, 100) }; }
         }));
