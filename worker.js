@@ -759,6 +759,45 @@ export default {
           setupLast,
           missing: ['KIS_APPKEY', 'KIS_APPSECRET'].filter(k => !env[k]) }, 200, h);
       }
+      if (url.pathname === '/diag/kis') { // 개발용 점검: 어떤 지표 코드가 되는지 '모양'만 알려 줘요 (가격은 내보내지 않아요)
+        const m = (url.searchParams.get('m') || 'N').toUpperCase();
+        const codes = (url.searchParams.get('codes') || '').split(',').map(x => x.trim()).filter(Boolean).slice(0, 20);
+        const end = ymd(new Date(Date.now() + 9 * 3600 * 1000)), start = ymd(new Date(Date.now() - 50 * 86400000));
+        const out = [];
+        for (let i = 0; i < codes.length; i += 5) {
+          out.push(...await Promise.all(codes.slice(i, i + 5).map(async code => {
+            try {
+              const d = await kis(env, '/uapi/overseas-price/v1/quotations/inquire-daily-chartprice', 'FHKST03030100',
+                { FID_COND_MRKT_DIV_CODE: m, FID_INPUT_ISCD: code, FID_INPUT_DATE_1: start, FID_INPUT_DATE_2: end, FID_PERIOD_DIV_CODE: 'D' });
+              const o1 = d.output1 || {}, rows = Array.isArray(d.output2) ? d.output2.filter(r => r && r.stck_bsop_date) : [];
+              return { code, name: o1.hts_kor_isnm || '', hasPrice: !!Number(o1.ovrs_nmix_prpr), rows: rows.length, last: rows[0] ? rows[0].stck_bsop_date : '', digits: String(o1.ovrs_nmix_prpr || '').replace(/[0-9]/g, '9') };
+            } catch (e) { return { code, err: String(e.message || e).slice(0, 80) }; }
+          })));
+          await sleep(350);
+        }
+        return json({ m, out }, 200, h);
+      }
+      if (url.pathname === '/diag/ext') { // 개발용 점검: 외부 공개 자료가 Worker에서 열리는지 상태만 확인해요
+        const tests = {
+          yahoo: 'https://query1.finance.yahoo.com/v8/finance/chart/%5EGSPC?range=1mo&interval=1d',
+          yahoo2: 'https://query2.finance.yahoo.com/v8/finance/chart/NQ%3DF?range=1mo&interval=1d',
+          stooq: 'https://stooq.com/q/d/l/?s=%5Espx&i=d',
+          stooqq: 'https://stooq.com/q/l/?s=%5Espx,%5Endx,nq.f,gc.f,cl.f,dx.f,usdkrw,10yusy.b,2yusy.b,%5Evix&f=sd2t2ohlcv&h&e=csv',
+          master: 'https://new.real.download.dws.co.kr/common/master/frgn_code.mst.zip',
+        };
+        const out = {};
+        await Promise.all(Object.entries(tests).map(async ([k, u]) => {
+          try {
+            const r = await fetch(u, { headers: { 'user-agent': 'Mozilla/5.0', accept: '*/*' } });
+            const buf = await r.arrayBuffer();
+            let shape = '';
+            if (k.startsWith('yahoo')) { try { const j = JSON.parse(new TextDecoder().decode(buf)); const res = j.chart && j.chart.result && j.chart.result[0]; shape = res ? 'points ' + (res.timestamp || []).length + ' meta ' + Object.keys(res.meta || {}).slice(0, 12).join('|') : JSON.stringify(j).slice(0, 120); } catch (e) { shape = 'not json'; } }
+            else if (k.startsWith('stooq')) { const t = new TextDecoder().decode(buf); shape = 'lines ' + t.split('\n').length + ' head ' + t.split('\n')[0].slice(0, 60) + (k === 'stooqq' ? ' syms ' + t.split('\n').slice(1).map(l => l.split(',')[0] + ':' + (l.split(',')[6] && l.split(',')[6] !== 'N/D' ? 'ok' : 'nd')).join(' ') : ''); }
+            out[k] = { status: r.status, bytes: buf.byteLength, type: r.headers.get('content-type'), shape };
+          } catch (e) { out[k] = { err: String(e.message || e).slice(0, 100) }; }
+        }));
+        return json(out, 200, h);
+      }
       if (url.pathname === '/toss/status') { // 토스 연결 상태만 알려 줘요 (토스 데이터는 내보내지 않아요)
         if (!(await hasToss(env))) return json({ connected: false, reason: '토스 키가 아직 없어요. /setup 에서 연결하세요.' }, 200, h);
         try { await tossToken(env); }
