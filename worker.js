@@ -17,6 +17,7 @@
 //   GET /us?symbols=AAPL,MSFT,...    미국 종목 시세 · 시가총액 · 환율, 최대 20개
 //   GET /uschart?symbol=AAPL         미국 종목 1분봉 120개
 //   GET /candles?code=005930&p=D|W|M (&idx=1 지수) · /uscandles?symbol=AAPL&p=D|W|M   일봉 · 주봉 · 월봉
+//   GET /macro                       대시보드 지표: 지수 · VIX · 달러 인덱스 · 환율 · 금 · 유가 · 국채 금리 (30일 흐름 포함)
 //   GET /snapshot                    마지막으로 받은 전체 시세를 한 번에 (페이지 첫 화면용)
 //   GET /setup · /toss/status        토스증권 연결(고정 IP 중계 서버 경유) 페이지와 연결 상태
 //   GET /ws?t=<로그인 토큰>           토스 실시간 체결 웹소켓 (비밀번호 잠금이 켜져 있어야 열려요)
@@ -487,10 +488,68 @@ async function usCandles(env, sym, period) {
   return { period, rows: [...rows.values()].sort((a, b) => (a.d < b.d ? -1 : 1)) };
 }
 
+// ---------- 증시 지표 (대시보드 카드) ----------
+// 한국투자증권 "해외 종목·지수·환율 기간별 시세"로 현재값과 최근 30일 흐름을 받아요.
+// 시장 구분: N 해외지수·원자재·지수선물, X 환율, I 국채 금리
+const MACRO = [
+  { id: 'NQF', m: 'N', code: 'ENXH', name: '나스닥100 선물', dp: 1 },
+  { id: 'SPX', m: 'N', code: 'SPX', name: 'S&P500', dp: 1 },
+  { id: 'SOX', m: 'N', code: 'SOX', name: '필라델피아 반도체 SOX', dp: 1 },
+  { id: 'VIX', m: 'N', code: 'VIX', name: 'VIX', dp: 2 },
+  { id: 'DXY', name: '달러 인덱스 DXY', note: '6개 환율로 계산', dp: 2 },
+  { id: 'USDKRW', m: 'X', code: 'FX@KRW', name: '원/달러', dp: 1 },
+  { id: 'GOLD', m: 'N', code: 'XAUUSDCOMP', name: '골드', note: '$/oz', dp: 1 },
+  { id: 'WTI', m: 'N', code: 'WTIF', name: '오일 WTI', note: '$/bbl', dp: 2 },
+  { id: 'US10Y', m: 'I', code: 'Y0202', name: '미국 10년 국채', kind: 'yield' },
+  { id: 'US1Y', m: 'I', code: 'Y0203', name: '미국 1년 국채', kind: 'yield' },
+];
+// 달러 인덱스는 한국투자증권에 없어서, 공식 산식대로 6개 환율에서 계산해요
+const DXY_FX = [['FX@EUR', -0.576], ['FX@JPY', 0.136], ['FX@GBP', -0.119], ['FX@CAD', 0.091], ['FX@SEK', 0.042], ['FX@CHF', 0.036]];
+async function macroOne(env, m, code) {
+  const end = ymd(new Date(Date.now() + 9 * 3600 * 1000)), start = ymd(new Date(Date.now() - 50 * 86400000));
+  const d = await kis(env, '/uapi/overseas-price/v1/quotations/inquire-daily-chartprice', 'FHKST03030100',
+    { FID_COND_MRKT_DIV_CODE: m, FID_INPUT_ISCD: code, FID_INPUT_DATE_1: start, FID_INPUT_DATE_2: end, FID_PERIOD_DIV_CODE: 'D' });
+  const o = d.output1 || {};
+  const rows = (Array.isArray(d.output2) ? d.output2 : []).map(r => ({ d: r.stck_bsop_date, c: Number(r.ovrs_nmix_prpr) })).filter(r => r.d && r.c).sort((a, b) => (a.d < b.d ? -1 : 1));
+  const price = Number(o.ovrs_nmix_prpr) || (rows.length ? rows[rows.length - 1].c : null);
+  let prev = Number(o.ovrs_nmix_prdy_clpr) || null;
+  if (!prev && price != null && o.ovrs_nmix_prdy_vrss) prev = price - signed(Number(o.ovrs_nmix_prdy_vrss), o.prdy_vrss_sign);
+  if (!prev && rows.length > 1) prev = rows[rows.length - 2].c;
+  return { price, prev, rows };
+}
+async function macro(env) {
+  const jobs = [...MACRO.filter(x => x.code).map(x => [x.id, x.m, x.code]), ...DXY_FX.map(([c]) => [c, 'X', c])];
+  const got = {};
+  for (let i = 0; i < jobs.length; i += 5) {
+    await Promise.all(jobs.slice(i, i + 5).map(async ([id, m, code]) => { try { got[id] = await macroOne(env, m, code); } catch (_) { got[id] = null; } }));
+    if (i + 5 < jobs.length) await sleep(modeOf(env) === 'mock' ? 1100 : 300);
+  }
+  const items = [];
+  for (const def of MACRO) {
+    const base = { id: def.id, name: def.name, note: def.note || '', kind: def.kind || 'price', dp: def.dp == null ? 3 : def.dp };
+    if (def.id === 'DXY') {
+      const fx = DXY_FX.map(([c, w]) => [got[c], w]);
+      if (fx.some(([g]) => !g || !g.price || !g.prev)) continue;
+      const calc = vals => 50.14348112 * vals.reduce((acc, [v, w]) => acc * Math.pow(v, w), 1);
+      const price = calc(fx.map(([g, w]) => [g.price, w])), prev = calc(fx.map(([g, w]) => [g.prev, w]));
+      if (!(price > 60 && price < 160)) continue; // 환율 표기가 예상과 다르면 틀린 값을 보여 주지 않아요
+      const maps = fx.map(([g, w]) => [new Map(g.rows.map(r => [r.d, r.c])), w]);
+      const dates = fx[0][0].rows.map(r => r.d).filter(dt => maps.every(([mp]) => mp.has(dt)));
+      items.push({ ...base, price, prev, spark: dates.slice(-30).map(dt => +calc(maps.map(([mp, w]) => [mp.get(dt), w])).toFixed(3)) });
+      continue;
+    }
+    const g = got[def.id];
+    if (!g || g.price == null) continue;
+    items.push({ ...base, price: g.price, prev: g.prev, spark: g.rows.slice(-30).map(r => r.c) });
+  }
+  if (!items.length) throw new Error('지표를 받지 못했어요');
+  return { items, at: Date.now() };
+}
+
 // ---------- 스냅샷: 마지막으로 받은 전체 시세를 한 번에 내주기 ----------
 // 페이지를 열 때마다 종목을 하나씩 다시 묻지 않도록, 받은 시세를 모아 뒀다가 /snapshot 한 번으로 내줘요.
 // 값이 바뀌었을 때만(장이 닫혀 있으면 거의 안 바뀜) 최대 5분에 한 번 KV에 저장해요.
-const snap = { us: {}, kr: {}, idx: null, at: 0, dirty: false, grew: false, savedAt: 0, loaded: false };
+const snap = { us: {}, kr: {}, idx: null, macro: null, at: 0, dirty: false, grew: false, savedAt: 0, loaded: false };
 async function snapLoad(env) {
   if (snap.loaded) return;
   snap.loaded = true;
@@ -500,6 +559,7 @@ async function snapLoad(env) {
     if (!v) return;
     for (const k of ['us', 'kr']) for (const [code, it] of Object.entries(v[k] || {})) if (!snap[k][code]) snap[k][code] = it;
     if (!snap.idx && v.idx) snap.idx = v.idx;
+    if (!snap.macro && v.macro) snap.macro = v.macro;
     if (!snap.at) snap.at = v.at || 0;
   } catch (_) {}
 }
@@ -521,7 +581,7 @@ function snapSave(env, ctx) {
   const since = Date.now() - snap.savedAt;
   if (since < (snap.grew ? 15000 : 5 * 60 * 1000)) return;
   snap.savedAt = Date.now(); snap.dirty = false; snap.grew = false;
-  const p = env.TOKENS.put('snapshot', JSON.stringify({ us: snap.us, kr: snap.kr, idx: snap.idx, at: snap.at })).catch(() => {});
+  const p = env.TOKENS.put('snapshot', JSON.stringify({ us: snap.us, kr: snap.kr, idx: snap.idx, macro: snap.macro, at: snap.at })).catch(() => {});
   if (ctx && ctx.waitUntil) ctx.waitUntil(p);
 }
 // 장이 닫혀 있을 때는 값이 안 바뀌므로 같은 질문에 오래 기억한 답을 줘요
@@ -759,60 +819,6 @@ export default {
           setupLast,
           missing: ['KIS_APPKEY', 'KIS_APPSECRET'].filter(k => !env[k]) }, 200, h);
       }
-      if (url.pathname === '/diag/kis') { // 개발용 점검: 어떤 지표 코드가 되는지 '모양'만 알려 줘요 (가격은 내보내지 않아요)
-        const m = (url.searchParams.get('m') || 'N').toUpperCase();
-        const codes = (url.searchParams.get('codes') || '').split(',').map(x => x.trim()).filter(Boolean).slice(0, 20);
-        const end = ymd(new Date(Date.now() + 9 * 3600 * 1000)), start = ymd(new Date(Date.now() - 50 * 86400000));
-        const out = [];
-        for (let i = 0; i < codes.length; i += 5) {
-          out.push(...await Promise.all(codes.slice(i, i + 5).map(async code => {
-            try {
-              const d = await kis(env, '/uapi/overseas-price/v1/quotations/inquire-daily-chartprice', 'FHKST03030100',
-                { FID_COND_MRKT_DIV_CODE: m, FID_INPUT_ISCD: code, FID_INPUT_DATE_1: start, FID_INPUT_DATE_2: end, FID_PERIOD_DIV_CODE: 'D' });
-              const o1 = d.output1 || {}, rows = Array.isArray(d.output2) ? d.output2.filter(r => r && r.stck_bsop_date) : [];
-              return { code, name: o1.hts_kor_isnm || '', hasPrice: !!Number(o1.ovrs_nmix_prpr), rows: rows.length, last: rows[0] ? rows[0].stck_bsop_date : '', digits: String(o1.ovrs_nmix_prpr || '').replace(/[0-9]/g, '9') };
-            } catch (e) { return { code, err: String(e.message || e).slice(0, 80) }; }
-          })));
-          await sleep(350);
-        }
-        return json({ m, out }, 200, h);
-      }
-      if (url.pathname === '/diag/ext') { // 개발용 점검: 외부 공개 자료가 Worker에서 열리는지 상태만 확인해요
-        const tests = {
-          yahoo: 'https://query1.finance.yahoo.com/v8/finance/chart/%5EGSPC?range=1mo&interval=1d',
-          yahoo2: 'https://query2.finance.yahoo.com/v8/finance/chart/NQ%3DF?range=1mo&interval=1d',
-          stooq: 'https://stooq.com/q/d/l/?s=%5Espx&i=d',
-          stooqq: 'https://stooq.com/q/l/?s=%5Espx,%5Endx,nq.f,gc.f,cl.f,dx.f,usdkrw,10yusy.b,2yusy.b,%5Evix&f=sd2t2ohlcv&h&e=csv',
-          master: 'https://new.real.download.dws.co.kr/common/master/frgn_code.mst.zip',
-        };
-        const out = {};
-        const only = url.searchParams.get('only');
-        const grep = url.searchParams.get('grep');
-        await Promise.all(Object.entries(tests).filter(([k]) => !only || only.split(',').includes(k)).map(async ([k, u]) => {
-          try {
-            const r = await fetch(u, { headers: { 'user-agent': 'Mozilla/5.0', accept: '*/*' }, signal: AbortSignal.timeout(9000) });
-            const buf = await r.arrayBuffer();
-            let shape = '';
-            if (k.startsWith('yahoo')) { try { const j = JSON.parse(new TextDecoder().decode(buf)); const res = j.chart && j.chart.result && j.chart.result[0]; shape = res ? 'points ' + (res.timestamp || []).length + ' meta ' + Object.keys(res.meta || {}).slice(0, 12).join('|') : JSON.stringify(j).slice(0, 120); } catch (e) { shape = 'not json'; } }
-            else if (k.startsWith('stooq')) { const t = new TextDecoder().decode(buf); shape = 'lines ' + t.split('\n').length + ' head ' + t.split('\n')[0].slice(0, 60) + (k === 'stooqq' ? ' syms ' + t.split('\n').slice(1).map(l => l.split(',')[0] + ':' + (l.split(',')[6] && l.split(',')[6] !== 'N/D' ? 'ok' : 'nd')).join(' ') : ''); }
-            if (k === 'master' && r.ok) { // zip 안의 첫 파일을 풀어서, 찾는 말이 들어간 줄만 보여 줘요 (공개된 종목 코드표)
-              try {
-                const dv = new DataView(buf), u8 = new Uint8Array(buf);
-                const method = dv.getUint16(8, true), csize = dv.getUint32(18, true), nlen = dv.getUint16(26, true), xlen = dv.getUint16(28, true);
-                const start = 30 + nlen + xlen;
-                const raw = csize ? u8.slice(start, start + csize) : u8.slice(start);
-                const data = method === 8 ? new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer()) : raw;
-                const text = new TextDecoder('euc-kr').decode(data);
-                const lines = text.split(/\r?\n/);
-                const re = grep ? new RegExp(grep, 'i') : null;
-                shape = { lines: lines.length, sample: lines.slice(0, 3).map(l => l.slice(0, 120)), hits: re ? lines.filter(l => re.test(l)).slice(0, 60).map(l => l.replace(/\s+/g, ' ').slice(0, 110)) : [] };
-              } catch (e) { shape = 'unzip failed: ' + String(e.message || e); }
-            }
-            out[k] = { status: r.status, bytes: buf.byteLength, type: r.headers.get('content-type'), shape };
-          } catch (e) { out[k] = { err: String(e.message || e).slice(0, 100) }; }
-        }));
-        return json(out, 200, h);
-      }
       if (url.pathname === '/toss/status') { // 토스 연결 상태만 알려 줘요 (토스 데이터는 내보내지 않아요)
         if (!(await hasToss(env))) return json({ connected: false, reason: '토스 키가 아직 없어요. /setup 에서 연결하세요.' }, 200, h);
         try { await tossToken(env); }
@@ -832,9 +838,15 @@ export default {
       if (!env.KIS_APPKEY || !env.KIS_APPSECRET) return json({ error: 'KIS_APPKEY와 KIS_APPSECRET를 Worker 설정에 등록하세요' }, 500, h);
       await snapLoad(env);
       if (url.pathname === '/snapshot') { // 마지막으로 받은 전체 시세 (한 번에)
-        return json({ us: Object.values(snap.us), kr: Object.values(snap.kr), idx: snap.idx || [], at: snap.at }, 200, h);
+        return json({ us: Object.values(snap.us), kr: Object.values(snap.kr), idx: snap.idx || [], macro: snap.macro, at: snap.at }, 200, h);
       }
       const krTtl = krOpenNow() ? 2000 : 60000, usTtl = usOpenNow() ? 2000 : 60000;
+      if (url.pathname === '/macro') { // 대시보드 지표 카드 (1분마다 새로 받아요)
+        const rm = await cached('macro', 60000, () => macro(env));
+        if (!snap.macro || snap.macro.at !== rm.at) { if (!snap.macro) snap.grew = true; snap.macro = rm; snap.dirty = true; }
+        snapSave(env, ctx);
+        return json(rm, 200, h);
+      }
       if (url.pathname === '/index') {
         const r = await cached('index', krTtl, () => indexes(env));
         const good = (r.items || []).filter(x => x.price != null);
